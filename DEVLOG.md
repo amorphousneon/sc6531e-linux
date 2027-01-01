@@ -186,4 +186,48 @@ Completed a top-to-bottom multi-area audit documented in `fullaudit.md` (`5` CRI
   - Cut idle sleep from `4 ms` → **`1 ms`** in `backend.rs` and idle `libc::poll()` timeout from `5 ms` → **`1 ms`** in `cli.rs`.
 - **Verification:** `cargo build --release -j2` exited `0` with zero errors and zero warnings.
 
+---
+
+## 18. `/proc/battery`, `/proc/kpled`, `morse`, & Temporary `/proc/probe`
+
+- **Battery / AUXADC (`sc6531e-usb.c` → `/proc/battery`, `0444`):**
+  - Added mutex-serialized (`adc_lock`) lazy AUXADC init using `sc6531e_adi_read_reg()` / `sc6531e_adi_update_bits()` under `adi_lock` (keeping IRQs enabled during polling).
+  - Enables `0x82001408` bit 5 and `0x8200140C` bits 5–6 (`ADI_ADC_RST`, leaving `ADI_ANA_EN1` at `0x1410` untouched for watchdog reset), pulses `ADC_SOFT_RST` (`0x82001414` bit 5: set `1`, `20 µs`, clear `0`), writes `0x82001348 = 0xE0`.
+  - Conversion sequence writes `0x82001300 = 0x0001` (`START=0`), `0x82001304 = 0x0040` (CH0 `VBAT_DET`, large 3.0 V range, bit 5 cleared), clears `0x82001354 = 0x0FFF`, and writes `0x82001300 = 0x0003` (`START` 0→1 edge).
+  - Non-failing diagnostic output reports `timeout=<0|1>`, `raw`, `chgr` (`0x8200155C` bit 2), `cv` (bit 4), `batdet` (`0x82001564` bit 9), plus hex dumps of `1408`, `140c`, `1414`, `1530` (`AUXAD_CTL`), `1300`, `1304`, `1348`, `134c`, `1350`, `1354`, `1358`, `135c`. Linear mV calibration deferred until `raw` is measured against a known voltage.
+- **Keypad LED (`sc6531e-usb.c` → `/proc/kpled`, `0644`):**
+  - Renamed initial `/proc/torch` (`0`/`1`) to `/proc/kpled` accepting levels `0`–`15` on `KPLED_CTRL` (`0x82001540`): `0` sets bit 11 (`KPLED_PD`), `1`–`15` clears bit 11 and writes `(level << 12)` into `[15:12]` (`0.9`–`79.2 mA`).
+- **`morse` applet (`user/morse.c`):**
+  - Added minimal freestanding applet (`morse [-b] [-u ms] TEXT...`, standard `1u/3u/1u/3u/7u` timing) targeting `/proc/kpled` (`4`/`0`) by default or `/proc/backlight` with `-b` (saves/restores previous brightness). Fixed freestanding `strcpy`/`atoi` → `memcpy`/inline digit loop.
+- **Temporary torch/AUXADC probe (`sc6531e-usb.c` → `/proc/probe`, `0644`):**
+  - Added `kpled`, `vibr` (`0x82001544` bit 8), `cama` (`0x82001438` with saved original), `camd` (`0x82001484` with saved original), `agpio <0-3> <0|1>` (`0x82001780` ADI `GPIO128–131`), `gpio <0-3> <0|1>`, and `gbank <0-4> <0-15> <0|1>` across `ioremap(0x8A000000, 0x280)` (banks `0`–`4`, stride `0x80`).
+- **Latest build (`e5ed4203`):**
+  - `build/sc6531e-linux.bin`: **`1,681,344 / 2,031,616` B** (`350,272` B free), SHA-256 `e5ed42031dd0e7b986341ccfc9459bc30f0dc8e0f70b6ea80716f05973b9141f`.
+  - All 5 drivers verified byte-identical between `kernel/drivers/` and `src/drivers/misc/`.
+
+---
+
+## 19. Hardware Torch (`GPIO_22`), Upgraded `morse`, `torch`/`keypad`, & Stock AUXADC Sequence
+
+- **Confirmed hardware torch via `/proc/probe`:**
+  - Read-only `0x8B000000` dump plus temporary `gclk_set`/`gclk_clr` confirmed `GPIO_D` clocks needed to be enabled via the atomic SET register `writel((1u << 23) | (1u << 7), gclk_base + 0x10a8)` (no reset pulse to `0x8B001068`).
+  - `gbank 1 6 1` (`GPIO_22`, bank 1 @ `0x8A000080` bit 6) lit the physical torch LED on **itel it2163**.
+- **Promoted `/proc/torch` & removed `/proc/probe` (`sc6531e-usb.c`):**
+  - Added `/proc/torch` (`0644`): configures `GPIO_22` as output (`dmsk`/`dir` bit 6 = `1`, `inen` bit 6 = `0`), writes `data` bit 6, and reads back `0`/`1`.
+  - Removed temporary `/proc/probe` (`gclk_set`, `gclk_clr`, `gbank`, `gpio`, `agpio`, `vibr`, `cama`, `camd`) and narrowed `gpio0_base` `ioremap` back to `0x100` (keeping `gclk_base` at `0x1100` for `0x10a8`).
+  - Kept `/proc/kpled` (`0`–`15`), `/proc/battery`, `/proc/backlight`, and `/proc/usb_ready` intact.
+- **Stock `flash.bin` AUXADC sequence (`sc6531e-usb.c`):**
+  - Added `sc_auxadc_hw_init()` matching `0x00DC3A` / `0x02541A` / `0x02546E`: RMW `0x1408 |= BIT(5)`, `0x140c |= 0x60`, pulse `0x1414` bit 5 (`20 µs` high / `20 µs` low), RMW `0x1300 |= BIT(0)` (no `0xffffu` clobber), direct write `0x1348 = 0x00e0u`.
+  - Updated `sc_auxadc_sample_vbat()` to match `0x00DCEC` (`ch=0, scale=1`) with 1 retry (`0x00DD30`): RMW `0x1354 |= BIT(0)`, clear `0x1f | BIT(5)` / set `BIT(6)` on `0x1304`, RMW `0x1300 |= BIT(1)`, poll `0x135c & BIT(0)` (`2000 × 10 µs`), read `0x134c & 0x0fff`, clear `0x1354 |= 0x0fff`.
+- **Upgraded `morse` & added `torch` / `keypad` shortcuts (`user/morse.c`, `user/tools.c`):**
+  - `morse` now defaults to `/proc/torch` (`1`/`0`), adds `--kpled` (`15`/`0`), `--both`, `-b` (`/proc/backlight` with save/restore), `--wpm <1..40>` (default `12`, `dot_ms = 1200 / wpm`), `--loop`, `-h`/`--help`, and a clean `SIGINT`/`SIGTERM` handler (`NR_sigaction`) that shuts LED(s) off on exit.
+  - Modes: `sos`, `beacon`, `blink`, `fast`, `strobe`, `double`, `heartbeat`, `random`, `on`, `off`, `raw "<dots/dashes>"`, and `text <message>` (`A–Z`, `0–9`, `.`, `,`, `?`, `/`, `-`).
+  - Added `torch` (`-on`/`on`/`1`, `-off`/`off`/`0`, no-args read) and `keypad` (`-on`/`on` → `15`, `-off`/`off` → `0`, `<0..15>`, no-args read).
+  - Renamed local `usage()` → `morse_usage()` to avoid conflicting with `pico.h`.
+- **Latest build (`62a32cbe`):**
+  - `build/sc6531e-linux.bin`: **`1,677,248 / 2,031,616` B** (`354,368` B free), `root.romfs` = `510,976` B, `/bin/sh` = `381,184` B, SHA-256 `62a32cbe8605b4390747ffc2f5e9ff368368df0314f5a085d1dda6582e736aa4`.
+  - All 5 drivers verified byte-identical between `kernel/drivers/` and `src/drivers/misc/`.
+
+
+
 

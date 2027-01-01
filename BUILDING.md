@@ -105,8 +105,11 @@ Hardcoded for **`128×160` RGB565** over **SPI1 (`0x69000000`)** with parallel L
 - **`kernel/drivers/sc6531e-lcdcon.c`:** `KEYPAD_BASE_ADDR` (`0x87000000`), `APB_PWR_EN_ADDR` (`0x8b0010a8`), `KPD_SRAM_ADDR` (`0x40007f00`), and the raw keycode table in `kpd_handle_key()` / `kpd_multitap_seq()` (`0x01`=DIAL, `0x04..0x07`=D-pad, `0x08`=LSOFT, `0x09`=RSOFT, `0x0d`=CENTER, `0x23`=`#`, `0x2a`=`*`, `0x30..0x39`=`0..9`).
 - **Debugging a different keypad:** Boot over USB and run `cat /proc/kpd` idle and while holding each key to inspect live `raw`, `st`, `last_rc`, and the extracted `map:`.
 
-### D. Backlight, Clocks & Timers
+### D. Backlight, Clocks, Torch, KPLED & AUXADC
 - **Backlight register:** `ADI_WHTLED_CTRL` (`0x8200153c`) in `boot/main.c` and `kernel/drivers/sc6531e-usb.c`. Different Spreadtrum PMIC revisions can use different ADI offsets.
+- **Hardware torch (`GPIO_22`):** `sc6531e-usb.c` enables `GPIO_D` APB/RTC clocks via `0x8B0010A8 = (1 << 23) | (1 << 7)` (no reset pulse to `0x8B001068`) and drives bank 1 bit 6 at `0x8A000080` (`dmsk`/`dir`/`inen`/`data`) via `/proc/torch`. On another phone, adjust `GPIO_BANK1_OFF` and `TORCH_GPIO_BIT`.
+- **Keypad LED (`KPLED_CTRL`):** `0x82001540` via `/proc/kpled` (`0` sets bit 11 `KPLED_PD`; `1`–`15` writes `(level << 12)` into `[15:12]`).
+- **Battery / AUXADC:** `sc6531e-usb.c` uses `0x82001408` bit 5, `0x8200140C` bits 5–6, `0x82001414` bit 5 (`ADC_SOFT_RST` pulse), `0x82001300`–`0x8200135C` (CH0 `VBAT_DET`), `CHGR_STATUS` (`0x8200155C`), and `MIXED_CTRL1` (`0x82001564`) via `/proc/battery`.
 - **Timer (`TIM2` + `SYST`):** `kernel/drivers/timer-sc6531e.c` enables `APB_TIM02_EB = 0x00410000` (`0x8b0010a8`) and pulses `APB_TIM02_RST = 0x00002000` (`0x8b001068` / `0x8b002068`). Without this, `jiffies` stalls and all `timer_list` callbacks (keypad, cursor blink) never fire.
 - **Bootargs & `lpj`:** `kernel/sc6531e-it2163.dts` sets `lpj=1040000` (tuned for 208 MHz ARM926EJ-S).
 

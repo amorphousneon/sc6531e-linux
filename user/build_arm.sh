@@ -31,7 +31,7 @@ link init init_it2163.c
 
 echo "=== Building /bin/sh (200+ built-in commands) ==="
 link sh tools.c sh.c files.c text.c system.c less.c img.c net.c tls.c edit.c pack.c \
-    sftp.c daemon.c session.c usual.c mcp.c sd.c \
+    sftp.c daemon.c session.c usual.c mcp.c sd.c morse.c \
     ../boot/crypto/monocypher.c ../boot/crypto/monocypher-ed25519.c
 
 echo "=== Building /bin/desktop ==="

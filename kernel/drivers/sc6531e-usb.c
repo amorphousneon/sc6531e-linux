@@ -22,6 +22,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -45,8 +46,29 @@
 #define ADI_RD_DATA		0x000c
 #define ADI_LDO_USB		0x147c
 #define ADI_WHTLED_CTRL		0x153c
+#define ADI_KPLED_CTRL		0x1540
+#define ADI_CHGR_STATUS		0x155c
+#define ADI_MIXED_CTRL1		0x1564
+#define ADI_ADC_CTRL		0x1300
+#define ADI_ADC_CH_CFG		0x1304
+#define ADI_ADC_SLOW_HW		0x1348
+#define ADI_ADC_DATA		0x134c
+#define ADI_ADC_INT_EN		0x1350
+#define ADI_ADC_INT_CLR		0x1354
+#define ADI_ADC_INT_MASK	0x1358
+#define ADI_ADC_INT_RAW		0x135c
+#define ADI_AUXAD_CTL		0x1530
+#define ADI_ADC_RST		0x140c	/* AUXADC enable/reset bits 5-6 */
+#define ADI_ADC_SOFT_RST	0x1414	/* bit 5 = ADC_SOFT_RST */
 #define ADI_ANA_EN0		0x1408
 #define ADI_ANA_EN1		0x1410
+#define GPIO0_BASE_ADDR		0x8a000000u
+#define GPIO_BANK1_OFF		0x80u	/* GPIO_16..GPIO_31 (torch = GPIO_22, bit 6) */
+#define TORCH_GPIO_BIT		6u
+#define GPIO_DATA		0x00
+#define GPIO_DMSK		0x04
+#define GPIO_DIR		0x08
+#define GPIO_INEN		0x28
 #define ADI_WDG_BASE		0x1040
 #define ADI_WDG_LOAD_LOW	(ADI_WDG_BASE + 0x00)
 #define ADI_WDG_LOAD_HIGH	(ADI_WDG_BASE + 0x04)
@@ -90,11 +112,17 @@
 static void __iomem *usb_base;
 static void __iomem *adi_base;
 static void __iomem *intc1_base;
+static void __iomem *gpio0_base;
+static void __iomem *gclk_base;
 static DEFINE_SPINLOCK(usb_lock);
 static DEFINE_SPINLOCK(adi_lock);
+static DEFINE_MUTEX(adc_lock);
 static int usb_host_ready;
 static int usb_in_service;
+static int auxadc_inited;
 static u32 bl_pct = 80u;
+static u8 kpled_level;
+static u8 torch_on;
 static u8 usb_ep0_log_mask;
 static u8 usb_ep0_logged_mask;
 
@@ -283,6 +311,243 @@ static ssize_t usb_ready_proc_read(struct file *f, char __user *buf, size_t len,
 
 static const struct proc_ops usb_ready_proc_ops = {
 	.proc_read	= usb_ready_proc_read,
+};
+
+/* Matches stock SC6531E flash.bin AUXADC init (0x00DC3A, 0x02541A, 0x02546E). */
+static int sc_auxadc_hw_init(void)
+{
+	unsigned long flags;
+	int ret;
+
+	ret = sc6531e_adi_update_bits(ADI_ANA_EN0, 0u, BIT(5));
+	if (ret)
+		return ret;
+	ret = sc6531e_adi_update_bits(ADI_ADC_RST, 0u, 3u << 5);
+	if (ret)
+		return ret;
+	ret = sc6531e_adi_update_bits(ADI_ADC_SOFT_RST, 0u, BIT(5));
+	if (ret)
+		return ret;
+	udelay(20);
+	ret = sc6531e_adi_update_bits(ADI_ADC_SOFT_RST, BIT(5), 0u);
+	if (ret)
+		return ret;
+	udelay(20);
+	ret = sc6531e_adi_update_bits(ADI_ADC_CTRL, 0u, BIT(0));
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&adi_lock, flags);
+	sc_adi_write(ADI_ADC_SLOW_HW, 0x00e0u);
+	spin_unlock_irqrestore(&adi_lock, flags);
+	return 0;
+}
+
+static int sc_auxadc_sample_vbat(u32 *raw_out, int *timed_out)
+{
+	u32 val = 0, sts = 0;
+	int attempt, i, ret;
+
+	*timed_out = 0;
+	*raw_out = 0;
+	if (!adi_base)
+		return -ENODEV;
+
+	mutex_lock(&adc_lock);
+	if (!auxadc_inited) {
+		ret = sc_auxadc_hw_init();
+		if (ret) {
+			mutex_unlock(&adc_lock);
+			return ret;
+		}
+		auxadc_inited = 1;
+	}
+
+	/* Matches stock flash.bin (0x00DCEC for ch=0, scale=1) with 1 retry (0x00DD30). */
+	for (attempt = 0; attempt < 2; attempt++) {
+		sts = 0;
+		ret = sc6531e_adi_update_bits(ADI_ADC_INT_CLR, 0u, BIT(0));
+		if (!ret)
+			ret = sc6531e_adi_update_bits(ADI_ADC_CH_CFG, 0x1fu | BIT(5), BIT(6));
+		if (!ret)
+			ret = sc6531e_adi_update_bits(ADI_ADC_CTRL, 0u, BIT(1));
+		if (ret) {
+			mutex_unlock(&adc_lock);
+			return ret;
+		}
+
+		for (i = 0; i < 2000; i++) {
+			ret = sc6531e_adi_read_reg(ADI_ADC_INT_RAW, &sts);
+			if (ret) {
+				mutex_unlock(&adc_lock);
+				return ret;
+			}
+			if (sts & BIT(0))
+				break;
+			udelay(10);
+		}
+		if (sts & BIT(0))
+			break;
+		if (attempt == 0)
+			sc_auxadc_hw_init();
+	}
+
+	ret = sc6531e_adi_read_reg(ADI_ADC_DATA, &val);
+	sc6531e_adi_update_bits(ADI_ADC_INT_CLR, 0u, 0x0fffu);
+	mutex_unlock(&adc_lock);
+	if (!(sts & BIT(0))) {
+		*timed_out = 1;
+		*raw_out = val & 0x0fffu;
+		return 0;
+	}
+	if (ret)
+		return ret;
+
+	*raw_out = val & 0x0fffu;
+	return 0;
+}
+
+static ssize_t battery_proc_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[320];
+	u32 raw = 0, chgr_sts = 0, mixed1 = 0, auxad = 0;
+	u32 r_en0 = 0, r_rst = 0, r_srst = 0, r_ctrl = 0;
+	u32 r_cfg = 0, r_slow = 0, r_data = 0, r_ien = 0, r_iclr = 0, r_imsk = 0, r_iraw = 0;
+	int n, ret, timed_out = 0;
+
+	ret = sc_auxadc_sample_vbat(&raw, &timed_out);
+	if (ret)
+		return ret;
+	/* TODO: Apply linear mV calibration once `raw` is measured against a known voltage. */
+	sc6531e_adi_read_reg(ADI_CHGR_STATUS, &chgr_sts);
+	sc6531e_adi_read_reg(ADI_MIXED_CTRL1, &mixed1);
+	sc6531e_adi_read_reg(ADI_AUXAD_CTL, &auxad);
+	sc6531e_adi_read_reg(ADI_ANA_EN0, &r_en0);
+	sc6531e_adi_read_reg(ADI_ADC_RST, &r_rst);
+	sc6531e_adi_read_reg(ADI_ADC_SOFT_RST, &r_srst);
+	sc6531e_adi_read_reg(ADI_ADC_CTRL, &r_ctrl);
+	sc6531e_adi_read_reg(ADI_ADC_CH_CFG, &r_cfg);
+	sc6531e_adi_read_reg(ADI_ADC_SLOW_HW, &r_slow);
+	sc6531e_adi_read_reg(ADI_ADC_DATA, &r_data);
+	sc6531e_adi_read_reg(ADI_ADC_INT_EN, &r_ien);
+	sc6531e_adi_read_reg(ADI_ADC_INT_CLR, &r_iclr);
+	sc6531e_adi_read_reg(ADI_ADC_INT_MASK, &r_imsk);
+	sc6531e_adi_read_reg(ADI_ADC_INT_RAW, &r_iraw);
+
+	n = scnprintf(tmp, sizeof(tmp),
+		      "timeout=%d\nraw=%u\nchgr=%u\ncv=%u\nbatdet=%u\n"
+		      "1408=%04x 140c=%04x 1414=%04x 1530=%04x\n"
+		      "1300=%04x 1304=%04x 1348=%04x 134c=%04x\n"
+		      "1350=%04x 1354=%04x 1358=%04x 135c=%04x\n",
+		      timed_out, raw,
+		      (chgr_sts >> 2) & 1u,
+		      (chgr_sts >> 4) & 1u,
+		      (mixed1 >> 9) & 1u,
+		      r_en0, r_rst, r_srst, auxad,
+		      r_ctrl, r_cfg, r_slow, r_data,
+		      r_ien, r_iclr, r_imsk, r_iraw);
+	return simple_read_from_buffer(buf, len, ppos, tmp, n);
+}
+
+static const struct proc_ops battery_proc_ops = {
+	.proc_read	= battery_proc_read,
+};
+
+/* Drives KPLED_CTRL (0x82001540): 0 = off (KPLED_PD bit 11), 1..15 = 0.9..79.2 mA. */
+static int sc_set_kpled(u32 level)
+{
+	int ret;
+
+	if (!adi_base)
+		return -ENODEV;
+	if (level)
+		ret = sc6531e_adi_update_bits(ADI_KPLED_CTRL,
+					      BIT(11) | (0xfu << 12),
+					      level << 12);
+	else
+		ret = sc6531e_adi_update_bits(ADI_KPLED_CTRL, 0u, BIT(11));
+	if (!ret)
+		kpled_level = (u8)level;
+	return ret;
+}
+
+static ssize_t kpled_proc_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[8];
+	int n = scnprintf(tmp, sizeof(tmp), "%u\n", kpled_level);
+
+	return simple_read_from_buffer(buf, len, ppos, tmp, n);
+}
+
+static ssize_t kpled_proc_write(struct file *f, const char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[16];
+	u32 val;
+	int ret;
+
+	if (len >= sizeof(tmp))
+		return -EINVAL;
+	if (copy_from_user(tmp, buf, len))
+		return -EFAULT;
+	tmp[len] = '\0';
+	if (kstrtou32(strim(tmp), 10, &val) || val > 15u)
+		return -EINVAL;
+	ret = sc_set_kpled(val);
+	return ret ? ret : (ssize_t)len;
+}
+
+static const struct proc_ops kpled_proc_ops = {
+	.proc_read	= kpled_proc_read,
+	.proc_write	= kpled_proc_write,
+};
+
+/* Hardware torch on itel it2163: GPIO_22 (bank 1 @ 0x8A000080, bit 6). */
+static int sc_set_torch(int on)
+{
+	void __iomem *bank;
+	u32 mask = BIT(TORCH_GPIO_BIT);
+
+	if (!gpio0_base)
+		return -ENODEV;
+	bank = gpio0_base + GPIO_BANK1_OFF;
+	writel_relaxed(readl_relaxed(bank + GPIO_DMSK) | mask, bank + GPIO_DMSK);
+	writel_relaxed(readl_relaxed(bank + GPIO_DIR) | mask, bank + GPIO_DIR);
+	writel_relaxed(readl_relaxed(bank + GPIO_INEN) & ~mask, bank + GPIO_INEN);
+	if (on)
+		writel_relaxed(readl_relaxed(bank + GPIO_DATA) | mask, bank + GPIO_DATA);
+	else
+		writel_relaxed(readl_relaxed(bank + GPIO_DATA) & ~mask, bank + GPIO_DATA);
+	torch_on = on ? 1u : 0u;
+	return 0;
+}
+
+static ssize_t torch_proc_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[4];
+	int n = scnprintf(tmp, sizeof(tmp), "%u\n", torch_on ? 1u : 0u);
+
+	return simple_read_from_buffer(buf, len, ppos, tmp, n);
+}
+
+static ssize_t torch_proc_write(struct file *f, const char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[16];
+	u32 val;
+	int ret;
+
+	if (len >= sizeof(tmp))
+		return -EINVAL;
+	if (copy_from_user(tmp, buf, len))
+		return -EFAULT;
+	tmp[len] = '\0';
+	if (kstrtou32(strim(tmp), 10, &val) || val > 1u)
+		return -EINVAL;
+	ret = sc_set_torch(val != 0u);
+	return ret ? ret : (ssize_t)len;
+}
+
+static const struct proc_ops torch_proc_ops = {
+	.proc_read	= torch_proc_read,
+	.proc_write	= torch_proc_write,
 };
 
 static inline void usb_set_maxpsize(u32 off, u32 n)
@@ -772,6 +1037,10 @@ static int __init sc6531e_usb_init(void)
 	gr_ctrl = ioremap(GR_USB_CTRL_ADDR, 4);
 	adi_base = ioremap(ADI_BASE_ADDR, 0x2000);
 	intc1_base = ioremap(INTC1_BASE_ADDR, 0x40);
+	gpio0_base = ioremap(GPIO0_BASE_ADDR, 0x100);
+	gclk_base = ioremap(0x8b000000u, 0x1100);
+	if (gclk_base)
+		writel((1u << 23) | (1u << 7), gclk_base + 0x10a8);
 	if (!ahb_pwr || !gr_ctrl || !adi_base || !intc1_base) {
 		ret = -ENOMEM;
 		goto err_unmap;
@@ -822,6 +1091,9 @@ static int __init sc6531e_usb_init(void)
 
 	proc_create("backlight", 0644, NULL, &bl_proc_ops);
 	proc_create("usb_ready", 0444, NULL, &usb_ready_proc_ops);
+	proc_create("battery", 0444, NULL, &battery_proc_ops);
+	proc_create("kpled", 0644, NULL, &kpled_proc_ops);
+	proc_create("torch", 0644, NULL, &torch_proc_ops);
 
 	/* Arm IRQ 37 AND 10 ms fallback pump BEFORE asserting D+ pull-up! */
 	ret = request_irq(irq, sc6531e_usb_irq, 0, "sc6531e-usb", NULL);
@@ -852,6 +1124,8 @@ err_unmap:
 	if (gr_ctrl) iounmap(gr_ctrl);
 	if (adi_base) { iounmap(adi_base); adi_base = NULL; }
 	if (intc1_base) { iounmap(intc1_base); intc1_base = NULL; }
+	if (gpio0_base) { iounmap(gpio0_base); gpio0_base = NULL; }
+	if (gclk_base) { iounmap(gclk_base); gclk_base = NULL; }
 	if (usb_base) { iounmap(usb_base); usb_base = NULL; }
 	return ret;
 }

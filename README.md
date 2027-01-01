@@ -136,7 +136,39 @@ sd cp <src> <dest>   # copy file from microSD to RAM (e.g. /tmp/...)
 | `/proc/kpd` | `0444` | Live keypad `ticks`, `cur_ticks`, `jiffies`, `mode`, `scroll_off`, `sb`, `alt`, raw registers (`ctrl`/`raw`/`st`/`en`/`pol`/`deb`/`div`), `magic`/`rows`/`cols`, last event, and extracted `kpd_map[]` |
 | `/proc/sd` | `0444` | microSD `state`, `type`, `rca`, `sectors`, `mib`, `last_cmd`, `last_err`, and `int_st` |
 | `/proc/backlight` | `0644` | Read/write LCD backlight percentage (`0`–`100`); `init` defaults to `25` |
+| `/proc/torch` | `0644` | Read/write hardware torch LED (`GPIO_22`, `0` or `1`) |
+| `/proc/kpled` | `0644` | Read/write keypad LED brightness (`0` = off, `1`–`15` = `0.9`–`79.2 mA`) |
+| `/proc/battery` | `0444` | AUXADC CH0 (`VBAT_DET`) sample, `chgr`/`cv`/`batdet` flags, and raw register diagnostics |
 | `/proc/usb_ready` | `0444` | USB host enumeration readiness flag |
+
+---
+
+## Torch, Keypad LED & Morse Commands
+
+Built directly into `/bin/sh` (and hardlinked under `/bin/`):
+
+```sh
+# Hardware torch (/proc/torch, GPIO_22)
+torch                 # print current state (0 or 1)
+torch -on             # turn on  (also accepts: on, 1)
+torch -off            # turn off (also accepts: off, 0)
+
+# Keypad LED (/proc/kpled, KPLED_CTRL)
+keypad                # print current level (0..15)
+keypad -on            # max brightness 15 (also accepts: on)
+keypad -off           # turn off 0 (also accepts: off)
+keypad 4              # set brightness 0..15
+
+# Morse & blink modes (defaults to /proc/torch; Ctrl+C turns LEDs off cleanly)
+morse sos
+morse --both --wpm 15 text "HELLO WORLD"
+morse --kpled --loop raw "... --- ..."
+morse -b beacon
+```
+
+**`morse` flags:** `--kpled` (drive `/proc/kpled` `15`/`0`), `--both` (torch + keypad), `-b` (blink `/proc/backlight`, restoring previous level), `--wpm N` (`1`–`40`, default `12`), `--loop` (repeat `text`/`raw`), `-h`/`--help`.
+
+**`morse` modes:** `sos`, `beacon`, `blink` (1 Hz), `fast` (`100 ms`), `strobe` (`40 ms`), `double`, `heartbeat`, `random`, `on`, `off`, `raw "<dots/dashes>"`, `text <message>` (`A–Z`, `0–9`, `.`, `,`, `?`, `/`, `-`).
 
 ---
 
