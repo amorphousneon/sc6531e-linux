@@ -1,6 +1,6 @@
 # sc6531e-linux
 
-> Standalone **Linux 6.12** on a Spreadtrum SC6531E feature phone — `4 MiB` PSRAM, `128×160` SPI1 LCD, SMS multi-tap keypad shell, USB bulk console, and a native Rust GUI terminal.
+> Standalone **Linux 6.12** on Spreadtrum SC6531E feature phones — `4 MiB` PSRAM, `128×160` SPI1 LCD, keypad shell, USB bulk console, and a native Rust GUI terminal, launched from [fpdoom](https://github.com/ilyakurdyukov/fpdoom)
 
 ![Arch](https://img.shields.io/badge/CPU-ARM926EJ--S%20%40%20208%20MHz-1f6feb?style=flat-square)
 ![Kernel](https://img.shields.io/badge/Linux-6.12.123-238636?style=flat-square)
@@ -8,6 +8,8 @@
 ![Client](https://img.shields.io/badge/Host%20GUI-Rust%20%28eframe%2Fegui%29-dea584?style=flat-square)
 
 > **Currently tested on:** **itel it2163** (Spreadtrum SC6531E, `MEM_REMAP == 0`)
+>
+> **Zero upstream patches:** Packaged as a single self-contained `.bin` launched directly from [Ilya Kurdyukov's upstream `fpdoom`](https://github.com/ilyakurdyukov/fpdoom) (`fpmenu`) — **no modifications to upstream `fpdoom` are required.**
 
 ---
 
@@ -73,7 +75,11 @@ Polled every `25 ms` with edge debounce and a `600 ms` multi-tap commit window:
 
 ## Building & Flashing
 
+See **[BUILDING.md](BUILDING.md)** for the full build walkthrough, SD card setup, and a complete porting checklist covering every hardcoded `itel it2163` / SC6531E value you need to change for another device.
+
 Prerequisites: `arm-none-eabi-gcc`, `dtc`, `python3`, and Rust (`cargo`) for the host GUI client.
+
+Quick build:
 
 ```sh
 # 1. Build Linux kernel Image
@@ -89,7 +95,7 @@ env PATH="$PWD/tools:/usr/local/bin:/usr/bin:/bin" \
 
 > Pass `KPD_SAFE_SKIP=1 ./build.sh` to skip flash/LZMA keymap extraction during boot debugging.
 
-Copy `build/sc6531e-linux.bin` to `/fpbin/sc6531e-linux.bin` on your SD card and launch it from `fpmenu` (`config.txt`).
+Copy `build/sc6531e-linux.bin` to `/fpbin/sc6531e-linux.bin` on your SD card and launch it from **upstream `fpdoom`'s `fpmenu`** (`config.txt`) — no fork or patches to `fpdoom` needed.
 
 ### Host Terminal (`tools/usb_term_rs/`)
 
@@ -118,9 +124,11 @@ python3 tools/usb_term.py
 
 ## Documentation & Credits
 
-- See **[DEVLOG.md](DEVLOG.md)** for the full chronological bring-up journal (blink/morse debugging, `MEM_REMAP == 0`, GCC `-Os` `udf #0`, `TIM2` clock gating, and every bug fix along the way).
-- See **[CREDITS.md](CREDITS.md)** for full attributions and upstream links:
+- **[BUILDING.md](BUILDING.md)** — Full build steps, host clients, and porting guide for other SC6531E / SC6531DA devices.
+- **[DEVLOG.md](DEVLOG.md)** — Full chronological bring-up journal (blink/morse debugging, `MEM_REMAP == 0`, GCC `-Os` `udf #0`, `TIM2` clock gating, and every bug fix along the way).
+- **[CREDITS.md](CREDITS.md)** — Full attributions and upstream links:
   - **Author:** **AmorphousNeon**
   - **Linux Kernel** (Linus Torvalds & contributors, GPL-2.0) — https://www.kernel.org/
   - **PicoLinux** by **Andrei-Alexandru Staicu** — https://github.com/andrei-staicu/picolinux
-  - **fpdoom** by **Ilya Kurdyukov** (SC6531E hardware reference) & **Monocypher**
+  - **fpdoom** by **Ilya Kurdyukov** — https://github.com/ilyakurdyukov/fpdoom (runs directly from unmodified upstream `fpdoom` / `fpmenu`)
+  - **Monocypher** — https://monocypher.org/
