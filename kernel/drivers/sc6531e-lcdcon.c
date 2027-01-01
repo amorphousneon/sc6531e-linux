@@ -70,6 +70,7 @@
 
 #define MAX_COLS		31u
 #define MAX_ROWS		26u
+#define SB_LINES		96u	/* 96*31*(1+2) = 8928 B scrollback ring */
 
 #include "mini_font.h"
 
@@ -88,6 +89,10 @@ static DEFINE_MUTEX(lcd_hw_mutex);
 static DEFINE_SPINLOCK(lcd_buf_lock);
 static char lcd_chars[MAX_ROWS][MAX_COLS];
 static u16 lcd_fg[MAX_ROWS][MAX_COLS];
+static char sb_chars[SB_LINES][MAX_COLS];
+static u16 sb_fg[SB_LINES][MAX_COLS];
+static u32 sb_head, sb_count, scroll_off;
+static int alt_screen;
 static u16 cur_fg = 0xffffu;
 static u32 cur_x, cur_y;
 static u32 saved_x, saved_y;
@@ -99,7 +104,7 @@ static u32 dsr_row, dsr_col;
 
 /* Minimal CSI escape parser for /bin/sh line editing */
 enum { ESC_NONE = 0, ESC_SEEN, ESC_CSI };
-static int esc_state;
+static int esc_state, esc_priv;
 static int esc_p[2], esc_np, esc_cur;
 
 /* Deferred flush + cursor blink timers */
@@ -224,6 +229,7 @@ static void lcd_clear_locked(void)
 	}
 	cur_x = 0;
 	cur_y = 0;
+	scroll_off = 0;
 	lcd_dirty = 1;
 }
 
@@ -231,6 +237,13 @@ static void lcd_scroll_locked(void)
 {
 	u32 r, c;
 
+	if (!alt_screen) {
+		memcpy(sb_chars[sb_head], lcd_chars[0], fb_cols);
+		memcpy(sb_fg[sb_head], lcd_fg[0], fb_cols * sizeof(u16));
+		sb_head = (sb_head + 1u) % SB_LINES;
+		if (sb_count < SB_LINES)
+			sb_count++;
+	}
 	for (r = 1; r < fb_rows; r++) {
 		memcpy(lcd_chars[r - 1], lcd_chars[r], fb_cols);
 		memcpy(lcd_fg[r - 1], lcd_fg[r], fb_cols * sizeof(u16));
@@ -322,6 +335,13 @@ static void lcd_handle_csi_locked(char act)
 		cur_x = saved_x < fb_cols ? saved_x : fb_cols - 1;
 		cur_y = saved_y < fb_rows ? saved_y : fb_rows - 1;
 		break;
+	case 'h':
+	case 'l':
+		if (esc_priv && (p0 == 1049 || p0 == 1047 || p0 == 47)) {
+			alt_screen = (act == 'h');
+			scroll_off = 0;
+		}
+		break;
 	case 'n':
 		if (p0 == 6) {
 			dsr_row = (cur_y < fb_rows ? cur_y : fb_rows - 1) + 1u;
@@ -340,6 +360,7 @@ static void lcd_put_char_locked(char ch)
 	if (esc_state == ESC_SEEN) {
 		if (ch == '[') {
 			esc_state = ESC_CSI;
+			esc_priv = 0;
 			esc_p[0] = 0;
 			esc_p[1] = 0;
 			esc_np = 0;
@@ -375,8 +396,11 @@ static void lcd_put_char_locked(char ch)
 			esc_cur = 0;
 			return;
 		}
-		if (ch == '?' || ch == '>')
+		if (ch == '?' || ch == '>') {
+			if (ch == '?')
+				esc_priv = 1;
 			return;
+		}
 		esc_state = ESC_NONE;
 		lcd_handle_csi_locked(ch);
 		return;
@@ -426,31 +450,69 @@ static void lcd_put_char_locked(char ch)
 	lcd_dirty = 1;
 }
 
-static void lcd_render_to_fb_locked(u32 cx, u32 cy, int show_cur, int show_mode, int mode)
+static void lcd_render_to_fb_locked(u32 cx, u32 cy, int show_cur, int show_mode, int mode, u32 s_off)
 {
 	static const char *const tags[3] = { "[abc]", "[ABC]", "[123]" };
 	static const u16 tag_fg[3] = { 0x07ffu, 0xffe0u, 0xffffu };
+	char sbuf[6];
 	u32 r, c, i;
 
 	for (r = 0; r < fb_rows; r++) {
+		const char *row_ch;
+		const u16 *row_fg;
+
+		if (s_off == 0u) {
+			row_ch = lcd_chars[r];
+			row_fg = lcd_fg[r];
+		} else {
+			int v = (int)fb_rows - 1 - (int)r + (int)s_off;
+
+			if (v < (int)fb_rows) {
+				int lr = (int)fb_rows - 1 - v;
+				row_ch = lcd_chars[lr];
+				row_fg = lcd_fg[lr];
+			} else {
+				u32 back = (u32)(v - (int)fb_rows);
+
+				if (back < sb_count) {
+					u32 idx = (sb_head + SB_LINES - 1u - back) % SB_LINES;
+					row_ch = sb_chars[idx];
+					row_fg = sb_fg[idx];
+				} else {
+					row_ch = NULL;
+					row_fg = NULL;
+				}
+			}
+		}
 		for (c = 0; c < fb_cols; c++) {
-			char ch = lcd_chars[r][c];
-			u16 fg = lcd_fg[r][c];
+			char ch = row_ch ? row_ch[c] : ' ';
+			u16 fg = row_fg ? row_fg[c] : 0xffffu;
 			u16 bg = 0x0000u;
 
-			if (show_cur && r == cy && c == cx) {
+			if (s_off == 0u && show_cur && r == cy && c == cx) {
 				fg = 0x0000u;
 				bg = 0x07e0u;
 			}
 			lcdcon_glyph(c, r, ch, fg, bg);
 		}
 	}
-	/* Compact mode indicator in top-right corner once /dev/ttyLCD0 is active. */
+	/* Compact mode / scrollback indicator in top-right corner once /dev/ttyLCD0 is active. */
 	if (show_mode && fb_cols >= 6u) {
 		u32 tx = fb_cols - 5u;
 
-		for (i = 0; i < 5u; i++)
-			lcdcon_glyph(tx + i, 0u, tags[mode][i], tag_fg[mode], 0x2104u);
+		if (s_off > 0u) {
+			u32 d = s_off > 99u ? 99u : s_off;
+			sbuf[0] = '[';
+			sbuf[1] = '^';
+			sbuf[2] = '0' + (char)(d / 10u);
+			sbuf[3] = '0' + (char)(d % 10u);
+			sbuf[4] = ']';
+			for (i = 0; i < 5u; i++)
+				lcdcon_glyph(tx + i, 0u, sbuf[i], 0xffe0u, 0x001fu);
+		} else {
+			for (i = 0; i < 5u; i++)
+				lcdcon_glyph(tx + i, 0u, tags[mode][i], tag_fg[mode], 0x2104u);
+		}
 	}
 }
 
@@ -458,7 +520,7 @@ static void lcd_render_to_fb_locked(u32 cx, u32 cy, int show_cur, int show_mode,
 static void lcd_flush_work_fn(struct work_struct *w)
 {
 	unsigned long flags;
-	u32 cx, cy;
+	u32 cx, cy, s_off;
 	int show_cur, show_mode, mode, dirty;
 
 	(void)w;
@@ -473,8 +535,9 @@ static void lcd_flush_work_fn(struct work_struct *w)
 	show_cur = cursor_on && lcd_tty_active;
 	show_mode = lcd_tty_active;
 	mode = kpd_mode;
+	s_off = scroll_off;
 	if (dirty)
-		lcd_render_to_fb_locked(cx, cy, show_cur, show_mode, mode);
+		lcd_render_to_fb_locked(cx, cy, show_cur, show_mode, mode, s_off);
 	spin_unlock_irqrestore(&lcd_buf_lock, flags);
 	if (dirty)
 		lcdcon_flush_hw();
@@ -517,7 +580,7 @@ static void lcdcon_write(struct console *co, const char *s, unsigned int count)
 	if (oops_in_progress || !lcd_tty_active) {
 		lcd_render_to_fb_locked(cur_x < fb_cols ? cur_x : fb_cols - 1,
 					cur_y < fb_rows ? cur_y : fb_rows - 1,
-					0, 0, kpd_mode);
+					0, 0, kpd_mode, 0u);
 		lcd_dirty = 0;
 		lcdcon_flush_hw();
 		spin_unlock_irqrestore(&lcd_buf_lock, flags);
@@ -556,6 +619,10 @@ static int sc_lcd_tty_open(struct tty_struct *tty, struct file *filp)
 		saved_x = 0;
 		saved_y = 0;
 		dsr_pending = 0;
+		alt_screen = 0;
+		sb_head = 0;
+		sb_count = 0;
+		scroll_off = 0;
 		lcd_clear_locked();
 		cursor_on = 1;
 	}
@@ -595,6 +662,7 @@ static ssize_t sc_lcd_tty_write(struct tty_struct *tty, const u8 *buf, size_t co
 		dsr_pending = 0;
 	}
 	cursor_on = 1;
+	scroll_off = 0;
 	spin_unlock_irqrestore(&lcd_buf_lock, flags);
 	if (send_dsr && sc_lcd_tty_drv) {
 		char rsp[16];
@@ -656,6 +724,19 @@ static const char *kpd_multitap_seq(u8 raw, int mode)
 	}
 }
 
+static void kpd_snap_live(void)
+{
+	unsigned long flags;
+
+	if (!scroll_off)
+		return;
+	spin_lock_irqsave(&lcd_buf_lock, flags);
+	scroll_off = 0;
+	lcd_dirty = 1;
+	spin_unlock_irqrestore(&lcd_buf_lock, flags);
+	schedule_work(&lcd_flush_work);
+}
+
 static void kpd_handle_key(u8 raw, int down)
 {
 	const char *seq;
@@ -664,6 +745,7 @@ static void kpd_handle_key(u8 raw, int down)
 	/* Right softkey / Back: short press = Backspace, hold >800 ms = Ctrl+C */
 	if (raw == 0x09) {
 		if (down) {
+			kpd_snap_live();
 			mt_key = 0;
 			rsoft_down = 1;
 			rsoft_long_fired = 0;
@@ -679,29 +761,62 @@ static void kpd_handle_key(u8 raw, int down)
 		return;
 
 	switch (raw) {
-	case 0x04:	/* UP */
+	case 0x04:	/* UP: 3-line scrollback in [123] normal mode, PGUP in alt screen */
 		mt_key = 0;
-		kpd_push_bytes((const u8 *)"\x1b[A", 3);
+		if (kpd_mode == 2) {
+			if (alt_screen) {
+				kpd_push_bytes((const u8 *)"\x1b[5~", 4);
+			} else {
+				spin_lock_irqsave(&lcd_buf_lock, flags);
+				if (scroll_off + 3u < sb_count)
+					scroll_off += 3u;
+				else
+					scroll_off = sb_count;
+				lcd_dirty = 1;
+				spin_unlock_irqrestore(&lcd_buf_lock, flags);
+				schedule_work(&lcd_flush_work);
+			}
+		} else {
+			kpd_snap_live();
+			kpd_push_bytes((const u8 *)"\x1b[A", 3);
+		}
 		return;
-	case 0x05:	/* DOWN */
+	case 0x05:	/* DOWN: 3-line scrollback in [123] normal mode, PGDN in alt screen */
 		mt_key = 0;
-		kpd_push_bytes((const u8 *)"\x1b[B", 3);
+		if (kpd_mode == 2) {
+			if (alt_screen) {
+				kpd_push_bytes((const u8 *)"\x1b[6~", 4);
+			} else {
+				spin_lock_irqsave(&lcd_buf_lock, flags);
+				scroll_off = scroll_off > 3u ? scroll_off - 3u : 0u;
+				lcd_dirty = 1;
+				spin_unlock_irqrestore(&lcd_buf_lock, flags);
+				schedule_work(&lcd_flush_work);
+			}
+		} else {
+			kpd_snap_live();
+			kpd_push_bytes((const u8 *)"\x1b[B", 3);
+		}
 		return;
 	case 0x06:	/* LEFT */
 		mt_key = 0;
+		kpd_snap_live();
 		kpd_push_bytes((const u8 *)"\x1b[D", 3);
 		return;
 	case 0x07:	/* RIGHT */
 		mt_key = 0;
+		kpd_snap_live();
 		kpd_push_bytes((const u8 *)"\x1b[C", 3);
 		return;
 	case 0x0d:	/* CENTER */
 	case 0x01:	/* DIAL */
 		mt_key = 0;
+		kpd_snap_live();
 		kpd_push_byte('\r');
 		return;
 	case 0x08:	/* LSOFT */
 		mt_key = 0;
+		kpd_snap_live();
 		kpd_push_byte('\t');
 		return;
 	case 0x23:	/* '#' cycle input mode */
@@ -713,6 +828,7 @@ static void kpd_handle_key(u8 raw, int down)
 		schedule_work(&lcd_flush_work);
 		return;
 	default:
+		kpd_snap_live();
 		break;
 	}
 
@@ -804,8 +920,9 @@ static int kpd_proc_show(struct seq_file *m, void *v)
 	int i, first = 1;
 
 	(void)v;
-	seq_printf(m, "ticks=%u cur_ticks=%u jiffies=%lu mode=%s ready=%d\n",
-		   kpd_ticks, cur_ticks, jiffies, modes[kpd_mode % 3], kpd_ready);
+	seq_printf(m, "ticks=%u cur_ticks=%u jiffies=%lu mode=%s ready=%d scroll_off=%u sb=%u alt=%d\n",
+		   kpd_ticks, cur_ticks, jiffies, modes[kpd_mode % 3], kpd_ready,
+		   scroll_off, sb_count, alt_screen);
 	if (kpd_base) {
 		seq_printf(m, "ctrl=0x%08x raw=0x%08x st=0x%08x en=0x%08x pol=0x%08x deb=%u div=%u\n",
 			   readl_relaxed(kpd_base + KPD_CTRL),

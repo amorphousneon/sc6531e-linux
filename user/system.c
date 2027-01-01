@@ -329,13 +329,35 @@ int watch_main(int c, char **v)
 	for (;;) { sys(NR_clock_gettime, 0, &t); when(t.s, rule, &w); ps("\033[H\033[2J"); if (!(f & 2)) { pf("Every %ss: %s    ", a[0], FB); stamp("%a %b %e %T %Y", t.s, &w); ps("\n\n"); } if (run(s) == 130) return 0; { const char *e; u32 ms = num(a[0], &e) * 1000; if (*e == '.') ms += num(e + 1, NULL) * 100; nap(ms ? ms : 100); } }
 }
 /* ---- power ---- */
+static void power_msg(const char *msg)
+{
+	static const char *const ttys[] = { "/dev/ttyLCD0", "/dev/ttySC0" };
+	u32 len = strlen(msg);
+	int i;
+
+	ps(msg);
+	flush();
+	for (i = 0; i < 2; i++) {
+		int fd = sys(NR_open, ttys[i], 1 | 04000 /* O_WRONLY | O_NONBLOCK */, 0);
+		if (fd >= 0) {
+			sys(NR_write, fd, msg, len);
+			sys(NR_close, fd);
+		}
+	}
+}
 int reboot_main(int c, char **v)	/* reboot, poweroff, halt, shutdown */
 {
-	int i, off = me[0] != 'r', boot = 0;
-	for (i = 1; i < c; i++) { if (!strcmp(v[i], "bootsel")) boot = 1; else if (!strcmp(v[i], "-r")) off = 0; else if (!strcmp(v[i], "-h") || !strcmp(v[i], "-P") || !strcmp(v[i], "-f") || !strcmp(v[i], "now") || !strcmp(v[i], "+0")) ; else return usage(); }
-	ps(boot ? "Entering BOOTSEL mode: the board becomes a USB drive\n" : off ? "Powering off\n" : "Rebooting\n"); flush(); sys(NR_sync);
-	if (off && !boot) return fail("poweroff", sys(NR_reboot, 0xfee1dead, 672274793, 0x4321fedc, NULL));
-	return fail("reboot", sys(NR_reboot, 0xfee1dead, 672274793, boot ? 0xa1b2c3d4 : 0x01234567, "bootsel"));
+	int i, off = me[0] != 'r';
+	for (i = 1; i < c; i++) {
+		if (!strcmp(v[i], "-r")) off = 0;
+		else if (!strcmp(v[i], "-h") || !strcmp(v[i], "-P") || !strcmp(v[i], "-f") || !strcmp(v[i], "now") || !strcmp(v[i], "+0")) ;
+		else return usage();
+	}
+	power_msg(off ? "\r\nPowering off...\r\n" : "\r\nRebooting...\r\n");
+	sys(NR_sync);
+	if (off)
+		return fail("poweroff", sys(NR_reboot, 0xfee1dead, 672274793, 0x4321fedc, NULL));
+	return fail("reboot", sys(NR_reboot, 0xfee1dead, 672274793, 0x01234567, NULL));
 }
 int clear_main(int c, char **v) { (void)c; (void)v; ps(me[0] == 'r' ? "\033c" : "\033[H\033[2J\033[3J"); return 0; }
 int true_main(int c, char **v) { (void)c; (void)v; return 0; }

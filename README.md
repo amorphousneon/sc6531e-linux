@@ -15,8 +15,10 @@
 
 ## What It Does
 
-- **Standalone pocket Linux terminal (`/dev/ttyLCD0`):** Full interactive `/bin/sh` (`31×26` grid, `3×5` font, blinking green cursor) on the built-in `128×160` SPI1 LCD with DECSC/DECRC and `CSI 6n` support.
-- **Built-in keypad matrix + SMS multi-tap:** `25 ms` debounced scanner (no `CONFIG_INPUT`/`evdev` bloat) using the device's own firmware keymap extracted at boot via SC6531E HW LZMA. Includes `abc` / `ABC` / `123` mode indicator in the top-right corner.
+- **Standalone pocket Linux terminal (`/dev/ttyLCD0`):** Full interactive `/bin/sh` (`31×26` grid, `3×5` font, blinking green cursor) on the built-in `128×160` SPI1 LCD with DECSC/DECRC, `CSI 6n`, and a **96-line color scrollback buffer** (`3` lines per click in `[123]` mode).
+- **Built-in keypad matrix + SMS multi-tap:** `25 ms` debounced scanner (no `CONFIG_INPUT`/`evdev` bloat) using the device's own firmware keymap extracted at boot via SC6531E HW LZMA. Includes `abc` / `ABC` / `123` (and `[^XX]` scrollback) indicator in the top-right corner.
+- **Read-only microSD access (`sd`):** Lazy PIO SDIO0 driver (`/dev/sd0`, `c 231:0`) + compact userspace FAT32 CLI (`sd info`, `sd ls`, `sd cat`, `sd cp`) with LFN support and zero `CONFIG_BLOCK`/`CONFIG_FAT_FS` bloat.
+- **Clean power control:** `shutdown -h now`, `shutdown -r now`, `poweroff`, `halt`, and `reboot` announce status on both TTYs, call `sync()`, and trigger the SC6531E watchdog reset.
 - **Dual independent shells:** `/dev/ttyLCD0` (keypad + LCD) and `/dev/ttySC0` (USB `1782:4d00` bulk console) run separate `/bin/sh` instances so they never clobber each other.
 - **Zero-Zadig Windows USB:** Built-in Microsoft OS 1.0 (WCID / `MSFT100` / `WINUSB`) descriptors auto-bind WinUSB on Windows 10/11.
 - **Native cross-platform GUI terminal (`tools/usb_term_rs/`):** Pure-Rust `eframe`/`egui` + `vte` + `nusb` + `serialport` client with truecolor, synchronized output (`\033[?2026h`), SGR mouse reporting, auto-reconnect, and non-blocking `TransferError::Fault` recovery.
@@ -66,7 +68,8 @@ Polled every `25 ms` with edge debounce and a `600 ms` multi-tap commit window:
 | `0` (`0x30`) | ` 0` (space, `0`) | ` 0` | `0` |
 | `*` (`0x2a`) | `/-._\|><~:*` | `/-._\|><~:*` | `/-._\|><~:*` |
 | `#` (`0x23`) | Cycle mode `abc` → `ABC` → `123` | | |
-| D-pad (`0x04`–`0x07`) | VT arrows (`\x1b[A`, `\x1b[B`, `\x1b[D`, `\x1b[C`) | | |
+| D-pad Up / Down (`0x04` / `0x05`) | `\x1b[A` / `\x1b[B` | `\x1b[A` / `\x1b[B` | 3-line scrollback (`[^XX]` badge; `\x1b[5~` / `\x1b[6~` in alt screen) |
+| D-pad Left / Right (`0x06` / `0x07`) | `\x1b[D` / `\x1b[C` | `\x1b[D` / `\x1b[C` | `\x1b[D` / `\x1b[C` |
 | Center / Dial (`0x0d` / `0x01`) | Enter (`\r`) | | |
 | Left softkey (`0x08`) | Tab (`\t`) | | |
 | Right softkey / Back (`0x09`) | Short: Backspace (`\x7f`) · Hold `>800 ms`: Ctrl+C (`\x03`) | | |
@@ -112,11 +115,25 @@ python3 tools/usb_term.py
 
 ---
 
+## Read-Only microSD (`sd`)
+
+Access a FAT32 microSD card via `/dev/sd0` (`c 231:0`, lazy PIO init, strictly read-only — zero `CONFIG_BLOCK`/`CONFIG_FAT_FS` overhead):
+
+```sh
+sd info              # card type, capacity, MBR/FAT32 info, volume label
+sd ls [path]         # compact listing (LFN + 8.3 fallback)
+sd cat <path>        # stream file to stdout
+sd cp <src> <dest>   # copy file from microSD to RAM (e.g. /tmp/...)
+```
+
+---
+
 ## Debug Interfaces
 
 | Path | Mode | Description |
 | :--- | :--- | :--- |
-| `/proc/kpd` | `0444` | Live keypad `ticks`, `cur_ticks`, `jiffies`, `mode`, raw registers (`ctrl`/`raw`/`st`/`en`/`pol`/`deb`/`div`), `magic`/`rows`/`cols`, last event, and extracted `kpd_map[]` |
+| `/proc/kpd` | `0444` | Live keypad `ticks`, `cur_ticks`, `jiffies`, `mode`, `scroll_off`, `sb`, `alt`, raw registers (`ctrl`/`raw`/`st`/`en`/`pol`/`deb`/`div`), `magic`/`rows`/`cols`, last event, and extracted `kpd_map[]` |
+| `/proc/sd` | `0444` | microSD `state`, `type`, `rca`, `sectors`, `mib`, `last_cmd`, `last_err`, and `int_st` |
 | `/proc/backlight` | `0644` | Read/write LCD backlight percentage (`0`–`100`); `init` defaults to `25` |
 | `/proc/usb_ready` | `0444` | USB host enumeration readiness flag |
 

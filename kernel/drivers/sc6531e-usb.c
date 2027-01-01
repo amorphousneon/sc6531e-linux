@@ -25,7 +25,9 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/pm.h>
 #include <linux/proc_fs.h>
+#include <linux/reboot.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/tty.h>
@@ -43,6 +45,13 @@
 #define ADI_RD_DATA		0x000c
 #define ADI_LDO_USB		0x147c
 #define ADI_WHTLED_CTRL		0x153c
+#define ADI_ANA_EN0		0x1408
+#define ADI_ANA_EN1		0x1410
+#define ADI_WDG_BASE		0x1040
+#define ADI_WDG_LOAD_LOW	(ADI_WDG_BASE + 0x00)
+#define ADI_WDG_LOAD_HIGH	(ADI_WDG_BASE + 0x04)
+#define ADI_WDG_CTRL		(ADI_WDG_BASE + 0x08)
+#define ADI_WDG_LOCK		(ADI_WDG_BASE + 0x20)
 
 #define USB_CTRL		0x000
 #define USB_INT_STS		0x018
@@ -161,6 +170,30 @@ static void sc_adi_write(u32 off, u32 val)
 	n = 200000;
 	while (!(readl_relaxed(adi_base + ADI_FIFO_STS) & BIT(21)) && --n)
 		cpu_relax();
+}
+
+int sc6531e_adi_read_reg(u32 off, u32 *out)
+{
+	unsigned long flags;
+
+	if (!adi_base || !out)
+		return -ENODEV;
+	spin_lock_irqsave(&adi_lock, flags);
+	*out = sc_adi_read(off);
+	spin_unlock_irqrestore(&adi_lock, flags);
+	return 0;
+}
+
+int sc6531e_adi_update_bits(u32 off, u32 clr, u32 set)
+{
+	unsigned long flags;
+
+	if (!adi_base)
+		return -ENODEV;
+	spin_lock_irqsave(&adi_lock, flags);
+	sc_adi_write(off, (sc_adi_read(off) & ~clr) | set);
+	spin_unlock_irqrestore(&adi_lock, flags);
+	return 0;
 }
 
 static void sc_set_backlight_pct(u32 pct)
@@ -599,6 +632,59 @@ static void sc6531e_usb_arm_eps(void)
 	writel_relaxed(15, usb_base + USB_TIMEOUT_LMT);
 }
 
+static void __noreturn sc_wdg_reset(u32 ticks)
+{
+	unsigned long flags;
+
+	local_irq_disable();
+	if (!adi_base)
+		for (;;)
+			cpu_relax();
+	spin_lock_irqsave(&adi_lock, flags);
+	/* Enable SC6531E watchdog clock/module (exact fpdoom sys_wdg_reset sequence). */
+	sc_adi_write(ADI_ANA_EN0, sc_adi_read(ADI_ANA_EN0) | BIT(2));
+	sc_adi_write(ADI_ANA_EN1, sc_adi_read(ADI_ANA_EN1) | BIT(2));
+	sc_adi_write(ADI_WDG_LOCK, 0xe551u);
+	sc_adi_write(ADI_WDG_CTRL, sc_adi_read(ADI_WDG_CTRL) | 9u);
+	sc_adi_write(ADI_WDG_LOAD_LOW, ticks & 0xffffu);
+	sc_adi_write(ADI_WDG_LOAD_HIGH, ticks >> 16);
+	sc_adi_write(ADI_WDG_CTRL, sc_adi_read(ADI_WDG_CTRL) | 2u);
+	sc_adi_write(ADI_WDG_LOCK, (~0xe551u) & 0xffffu);
+	spin_unlock_irqrestore(&adi_lock, flags);
+	for (;;)
+		cpu_relax();
+}
+
+static int sc_restart_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	(void)nb;
+	(void)action;
+	(void)data;
+	sc_wdg_reset(3276u);	/* ~100 ms @ 32768 Hz */
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block sc_restart_nb = {
+	.notifier_call	= sc_restart_notify,
+	.priority	= 128,
+};
+
+static void sc_power_off(void)
+{
+	unsigned long flags;
+
+	local_irq_disable();
+	if (adi_base) {
+		spin_lock_irqsave(&adi_lock, flags);
+		/* Turn off backlight and soft-disconnect USB D+ pull-up. */
+		sc_adi_write(ADI_WHTLED_CTRL, (sc_adi_read(ADI_WHTLED_CTRL) & ~0x1fu) | 1u);
+		sc_adi_write(ADI_LDO_USB, sc_adi_read(ADI_LDO_USB) | 1u);
+		spin_unlock_irqrestore(&adi_lock, flags);
+	}
+	/* fpdoom sys_exit() uses a 0.5 s watchdog reset (0x4000 @ 32768 Hz). */
+	sc_wdg_reset(0x4000u);
+}
+
 static int __init sc6531e_usb_init(void)
 {
 	struct device_node *np;
@@ -683,6 +769,8 @@ static int __init sc6531e_usb_init(void)
 
 	register_console(&sc_console);
 	misc_register(&pico_dev);
+	register_restart_handler(&sc_restart_nb);
+	pm_power_off = sc_power_off;
 
 	/* D+ pull-up ON LAST (exact fpj2me order) -> host enumerates 1782:4d00. */
 	spin_lock_irqsave(&adi_lock, flags);

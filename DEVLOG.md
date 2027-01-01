@@ -118,3 +118,29 @@ Before LCD refresh or USB gadget enumeration worked, the only reliable output ch
 
 - **`5a9e5d4a`** booted cleanly into a standalone `31×26` Linux 6.12 shell on `/dev/ttyLCD0` with a blinking green cursor, live `#` mode cycling (`[abc]` → `[ABC]` → `[123]`), working SMS multi-tap input, and `neofetch` executed directly from the physical keypad — alongside an independent USB shell on `/dev/ttySC0`.
 - Rebranded the entire repository from `i2163linux` / `it2163linux` / legacy leftovers to **`sc6531e-linux`** (output binary **`build/sc6531e-linux.bin`**).
+- Added **`CREDITS.md`** (Linux kernel, PicoLinux by Andrei-Alexandru Staicu, `fpdoom` by Ilya Kurdyukov, Monocypher, and AmorphousNeon) and **`BUILDING.md`** (full build steps + porting checklist for other SC6531E/SC6531DA devices).
+
+---
+
+## 13. `shutdown` / `poweroff` / `reboot` (`sc6531e-usb.c` + `user/system.c`)
+
+- Wired SC6531E watchdog reset (`ADI_ANA_EN0/1` `0x1408`/`0x1410 |= BIT(2)`, `ADI_WDG_LOCK` `0x1060 = 0xe551`, `LOAD` `0x1040`/`0x1044` @ `32768 Hz`, `CTRL` `0x1048`) into `register_restart_handler(&sc_restart_nb)` (~`100 ms` reboot) and `pm_power_off = sc_power_off` (backlight off, USB D+ soft-disconnect, IRQs disabled, `0.5 s` reset — matching `fpdoom/syscode.c`'s `sys_exit()`).
+- Updated `reboot_main()` in `user/system.c` (`shutdown -h now`, `shutdown -r now`, `poweroff`, `halt`, `reboot`) to announce status to stdout plus `/dev/ttyLCD0` and `/dev/ttySC0` (non-blocking), call `sync()`, and invoke `sys(NR_reboot, ...)` cleanly.
+- Verified on hardware (`2e550ba3`): `shutdown` syncs and cleanly resets back to RTOS.
+
+---
+
+## 14. `[123]` 3-Line Scrollback & Option B Read-Only microSD
+
+- **96-line color scrollback (`sc6531e-lcdcon.c`):**
+  - Audited `user/` for `\x1b[5~` / `\x1b[6~`: `sh.c` ignores them, while `less.c`, `edit.c`, and `store.c` handle them (and full-screen apps use `\x1b[?1049h` alt screen).
+  - Added a `96 × 31 × (1 + 2) = 8,928 B` ring buffer (`sb_chars` / `sb_fg`) in `.bss` plus `alt_screen` tracking (`\x1b[?1049h`/`1047h`/`47h`).
+  - In `[123]` mode when `!alt_screen`, D-pad Up/Down scrolls **3 lines** per click with a yellow-on-blue `[^XX]` top-right badge (not gated on `ICANON`); snaps to live bottom on Enter, typing, or new output. In alt screen, emits `\x1b[5~` / `\x1b[6~`.
+  - Exposed `scroll_off`, `sb`, and `alt` in `/proc/kpd`.
+- **Read-only microSD (`sc6531e-sd.c` → `/dev/sd0`, `c 231:0` + `user/sd.c`):**
+  - Exported mutex/spinlock-safe `sc6531e_adi_read_reg()` and `sc6531e_adi_update_bits()` from `sc6531e-usb.c` so USB and SD share ADI registers without racing.
+  - Strictly read-only (`CMD17` PIO via `buf_port`, mutex-guarded so USB/TIM2 IRQs stay enabled, `.write = NULL`, `O_WRONLY`/`O_RDWR` → `-EROFS`, lazy init, bounded `jiffies` timeouts, SDHC/SDXC & SDSC CSD v1/v2 capacity parsing, `SD_IOC_GET_INFO`, `/proc/sd`).
+  - Added compact read-only FAT32 CLI applet **`sd`** (`sd info`, `sd ls [path]` with LFN + 8.3 fallback, `sd cat <path>`, `sd cp <src> <dest>`) using ARM `_llseek` syscall `140` for >2 GiB cards.
+  - **Build (`723d11b1`):** `build/sc6531e-linux.bin` = **`1,681,184 / 2,031,616` B** (`350,432` B free; `+12,288` B total), `root.romfs` = `515,072` B (`entries=286`, `bad_csum=0`, `bad_loops=0`, `non_final_hrd=0`, `/dev/sd0` `c 231:0`, `/bin/sd`), `vmlinux` delta `.text +4,796 B`, `.data +452 B`, `.bss +9,568 B`.
+  - SHA-256: `723d11b1632589954888fd448a00be278680fc3038602c25f9f282361c750028`.
+

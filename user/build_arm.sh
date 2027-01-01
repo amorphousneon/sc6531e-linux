@@ -30,7 +30,7 @@ link init init_it2163.c
 
 echo "=== Building /bin/sh (200+ built-in commands) ==="
 link sh tools.c sh.c files.c text.c system.c less.c img.c net.c tls.c edit.c pack.c \
-    sftp.c daemon.c session.c usual.c mcp.c \
+    sftp.c daemon.c session.c usual.c mcp.c sd.c \
     ../boot/crypto/monocypher.c ../boot/crypto/monocypher-ed25519.c
 
 echo "=== Building /bin/desktop ==="
@@ -56,7 +56,7 @@ cat > "$R/etc/inittab" <<EOF
 ::respawn:/bin/sh
 EOF
 
-for n in console,c,5,1 tty,c,5,0 ttySC0,c,229,0 hvc0,c,229,0 ttyLCD0,c,230,0 \
+for n in console,c,5,1 tty,c,5,0 ttySC0,c,229,0 hvc0,c,229,0 ttyLCD0,c,230,0 sd0,c,231,0 \
          null,c,1,3 zero,c,1,5 urandom,c,1,9 random,c,1,8 kmsg,c,1,11 \
          pico,c,10,240 \
          ptyp0,c,2,0 ptyp1,c,2,1 ptyp2,c,2,2 ptyp3,c,2,3 \
