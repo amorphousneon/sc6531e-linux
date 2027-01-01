@@ -119,5 +119,8 @@ python3 tools/usb_term.py
 ## Documentation & Credits
 
 - See **[DEVLOG.md](DEVLOG.md)** for the full chronological bring-up journal (blink/morse debugging, `MEM_REMAP == 0`, GCC `-Os` `udf #0`, `TIM2` clock gating, and every bug fix along the way).
-- **Author:** **AmorphousNeon**
-- Built on the Linux kernel (GPL-2.0), Monocypher, and open-source userspace components. Hardware initialization references Spreadtrum SC6531E bare-metal tooling (`fpdoom` / `sakurafpdoom`).
+- See **[CREDITS.md](CREDITS.md)** for full attributions and upstream links:
+  - **Author:** **AmorphousNeon**
+  - **Linux Kernel** (Linus Torvalds & contributors, GPL-2.0) — https://www.kernel.org/
+  - **PicoLinux** by **Andrei-Alexandru Staicu** — https://github.com/andrei-staicu/picolinux
+  - **fpdoom** by **Ilya Kurdyukov** (SC6531E hardware reference) & **Monocypher**
