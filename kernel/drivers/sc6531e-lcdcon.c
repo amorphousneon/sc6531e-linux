@@ -288,23 +288,33 @@ static void lcd_handle_csi_locked(char act)
 		if (p0 == 2 || p0 == 3) {
 			lcd_clear_locked();
 		} else if (p0 == 0) {
-			for (c = cur_x; c < fb_cols; c++)
+			for (c = cur_x; c < fb_cols; c++) {
 				lcd_chars[cur_y][c] = ' ';
+				lcd_fg[cur_y][c] = 0xffffu;
+			}
 			for (r = cur_y + 1; r < fb_rows; r++)
-				for (c = 0; c < fb_cols; c++)
+				for (c = 0; c < fb_cols; c++) {
 					lcd_chars[r][c] = ' ';
+					lcd_fg[r][c] = 0xffffu;
+				}
 		}
 		break;
 	case 'K':
 		if (p0 == 2) {
-			for (c = 0; c < fb_cols; c++)
+			for (c = 0; c < fb_cols; c++) {
 				lcd_chars[cur_y][c] = ' ';
+				lcd_fg[cur_y][c] = 0xffffu;
+			}
 		} else if (p0 == 1) {
-			for (c = 0; c <= cur_x && c < fb_cols; c++)
+			for (c = 0; c <= cur_x && c < fb_cols; c++) {
 				lcd_chars[cur_y][c] = ' ';
+				lcd_fg[cur_y][c] = 0xffffu;
+			}
 		} else {
-			for (c = cur_x; c < fb_cols; c++)
+			for (c = cur_x; c < fb_cols; c++) {
 				lcd_chars[cur_y][c] = ' ';
+				lcd_fg[cur_y][c] = 0xffffu;
+			}
 		}
 		break;
 	case 'm':
@@ -426,6 +436,7 @@ static void lcd_put_char_locked(char ch)
 		if (cur_x > 0) {
 			cur_x--;
 			lcd_chars[cur_y][cur_x] = ' ';
+			lcd_fg[cur_y][cur_x] = 0xffffu;
 		}
 		lcd_dirty = 1;
 		return;
@@ -889,25 +900,25 @@ static void kpd_poll_cb(struct timer_list *t)
 		kpd_last_ev = event;
 		kpd_last_st = status;
 		writel_relaxed(0xfffu, kpd_base + KPD_INT_CLR);
-		if (!(status & 8u)) {
-			for (i = 0; i < 8; i++) {
-				if (event & (1u << i)) {
-					u32 b = (status >> ((i & 3) * 8)) & 0xffu;
-					u32 idx = ((b & 0x70u) >> 1) | (b & 7u);
-					u8 raw = kpd_map[idx & 63u];
-					int down = (i < 4);
+		for (i = 0; i < 8; i++) {
+			if (event & (1u << i)) {
+				u32 b = (status >> ((i & 3) * 8)) & 0xffu;
+				u32 idx = ((b & 0x70u) >> 1) | (b & 7u);
+				u8 raw = kpd_map[idx & 63u];
+				int down = (i < 4);
 
-					kpd_last_idx = idx & 63u;
-					kpd_last_code = raw;
-					if (raw == 0xffu || !raw)
-						continue;
-					if (down && kpd_down[idx & 63u])
-						continue;
-					if (!down && !kpd_down[idx & 63u])
-						continue;
-					kpd_down[idx & 63u] = (u8)down;
-					kpd_handle_key(raw, down);
-				}
+				if (down && (status & 8u))
+					continue;
+				kpd_last_idx = idx & 63u;
+				kpd_last_code = raw;
+				if (raw == 0xffu || !raw)
+					continue;
+				if (down && kpd_down[idx & 63u])
+					continue;
+				if (!down && !kpd_down[idx & 63u])
+					continue;
+				kpd_down[idx & 63u] = (u8)down;
+				kpd_handle_key(raw, down);
 			}
 		}
 	}
@@ -1065,9 +1076,6 @@ static int __init sc6531e_lcdtty_init(void)
 	if (!lcdcon_ready)
 		return -ENODEV;
 
-	timer_setup(&lcd_cursor_timer, lcd_cursor_cb, 0);
-	mod_timer(&lcd_cursor_timer, jiffies + msecs_to_jiffies(500));
-
 	tty_port_init(&sc_lcd_tty_port);
 	sc_lcd_tty_port.ops = &sc_lcd_tty_port_ops;
 	sc_lcd_tty_drv = tty_alloc_driver(1, TTY_DRIVER_REAL_RAW);
@@ -1094,6 +1102,8 @@ static int __init sc6531e_lcdtty_init(void)
 		return ret;
 	}
 
+	timer_setup(&lcd_cursor_timer, lcd_cursor_cb, 0);
+	mod_timer(&lcd_cursor_timer, jiffies + msecs_to_jiffies(500));
 	sc6531e_kpd_init();
 	return 0;
 }

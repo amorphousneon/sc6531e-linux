@@ -338,16 +338,17 @@ int unzip_main(int c, char **v)
 		for (i = 0; i < 30; i++) { if ((k = byte(z)) < 0) break; h[i] = k; if (i == 3 && le_(h, 4) != 0x04034b50) break; }
 		if (i < 30) { if (!n && (i < 3 || le_(h, 2) != 0x4b50)) return bad("this is no .zip file"); break; }	/* the list of contents at its end repeats what we have seen */
 		flags = le_(h + 6, 2); way = le_(h + 8, 2); sum = le_(h + 14, 4); size = le_(h + 18, 4); l = le_(h + 26, 2); x = le_(h + 28, 2); if (l > 250) return bad("a name is too long"); n++;
-		for (i = 0; i < l; i++) nm[i] = byte(z); nm[l] = 0; while (x--) byte(z); while (*nm == '/') memmove(nm, nm + 1, strlen(nm));
+		for (i = 0; i < l; i++) { if ((k = byte(z)) < 0) { if (out > 2) sys(NR_close, out); return bad("the file ends too early"); } nm[i] = (char)k; } nm[l] = 0; while (x--) byte(z); while (*nm == '/') memmove(nm, nm + 1, strlen(nm));
 		for (i = 1; i < (u32)c; i++) { char pat[128]; if (strlen(v[i]) < 128) { memcpy(pat, v[i], strlen(v[i]) + 1); globbed(pat); want |= fits(pat, nm); } }
 		if (flags & 1) return bad("this one has a password, which is not possible here"); if (way != 8 && (way || flags & 8)) return bad("this kind of packing is not known here");
 		for (q = nm; *q; ) { if (q[0] == '.' && q[1] == '.' && (!q[2] || q[2] == '/')) want = 0, ret = bad("a name with .. was left out"); while (*q && *q != '/') q++; while (*q == '/') q++; }
 		z->sink = nowhere; if (want && !(f & 1)) {
-			if (f & 4) out = 1; else { parents(nm); if (l && nm[strlen(nm) - 1] == '/') ; else if (!(f & 2) && sys(NR_lstat64, nm, &st) >= 0) ret = complain(nm, "exists already; -o replaces"); else { sys(NR_unlink, nm); if ((out = sys(NR_open, nm, 01101, 0644)) < 0) ret = fail(nm, out); } }
+			u32 nml = strlen(nm);
+			if (f & 4) out = 1; else { parents(nm); if (!nml || nm[nml - 1] == '/') ; else if (!(f & 2) && sys(NR_lstat64, nm, &st) >= 0) ret = complain(nm, "exists already; -o replaces"); else { sys(NR_unlink, nm); if ((out = sys(NR_open, nm, 01101, 0644)) < 0) ret = fail(nm, out); } }
 			if (out >= 0) z->out = out, z->sink = tofd;
 		}
-		if (way) { if (blocks(z)) { ret = complain(nm, "the packed data is damaged"); break; } }
-		else { z->crc = z->w = z->bits = z->nbits = 0; for (i = size; i && !z->bad; i--) { k = byte(z); if (k < 0) z->bad = 1; else outb(z, k); } if (z->w & 32767) window(z); if (z->bad) { ret = complain(nm, "the file ends too early"); break; } }
+		if (way) { if (blocks(z)) { if (out > 2) sys(NR_close, out); ret = complain(nm, "the packed data is damaged"); break; } }
+		else { z->crc = z->w = z->bits = z->nbits = 0; for (i = size; i && !z->bad; i--) { k = byte(z); if (k < 0) z->bad = 1; else outb(z, k); } if (z->w & 32767) window(z); if (z->bad) { if (out > 2) sys(NR_close, out); ret = complain(nm, "the file ends too early"); break; } }
 		if (flags & 8) { for (i = 0; i < 4; i++) h[i] = take(z, 8); if (le_(h, 4) == 0x08074b50) for (i = 0; i < 4; i++) h[i] = take(z, 8); sum = le_(h, 4); for (i = 0; i < 8; i++) take(z, 8); }
 		if (sum != z->crc) ret = complain(nm, "the packed data is damaged");
 		if (out > 2) sys(NR_close, out); total += z->w; if (want && f & 1) pf("%9u  %s\n", z->w, nm); else if (want && !(f & 12) && out > 2) pf("  %s\n", nm); flush();

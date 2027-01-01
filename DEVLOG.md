@@ -144,3 +144,46 @@ Before LCD refresh or USB gadget enumeration worked, the only reliable output ch
   - **Build (`723d11b1`):** `build/sc6531e-linux.bin` = **`1,681,184 / 2,031,616` B** (`350,432` B free; `+12,288` B total), `root.romfs` = `515,072` B (`entries=286`, `bad_csum=0`, `bad_loops=0`, `non_final_hrd=0`, `/dev/sd0` `c 231:0`, `/bin/sd`), `vmlinux` delta `.text +4,796 B`, `.data +452 B`, `.bss +9,568 B`.
   - SHA-256: `723d11b1632589954888fd448a00be278680fc3038602c25f9f282361c750028`.
 
+---
+
+## 15. Full Codebase Audit & Hardening Waves 1–3 (`fullaudit.md`)
+
+Completed a top-to-bottom multi-area audit documented in `fullaudit.md` (`5` CRITICAL, `32` HIGH, `59` MEDIUM, `60+` LOW), then patched across three waves while keeping networking applets, Monocypher, and `MK4` (`sc_power_off()` watchdog reset & `adi_lock`) intact:
+
+- **Wave 1 (`7ef5eb79`):** Bootloader `B1` (`volatile` + barrier in HW LZMA reset pulse) & `B2` (`boot.ld` `ASSERT()`s + `build.sh` PSRAM bounds checks); kernel `K1`–`K4`, `MK2`, `MK7`–`MK9`; `usb_term_rs` `U1`–`U2`, `MU1`, `MU3`–`MU5`; userspace `MC1`, `C1`–`C6`, `E1`–`E4`, `E13`, `E15`, `MC12`, `E18`–`E22`.
+- **Wave 2 (`30b63f04`):** `E5`–`E12`, `E14`, `E16`, `E17`, `MB1`–`MB6`, `MK1`, `MK3`, `MK5`, `MK6`, `B3`, `MC2`, `MC3`, `MC17`, `ME13`–`ME16`, `MU2`, `MU6`–`MU11`.
+- **Wave 3 (`a605abd3`):** Core userspace `MC4`–`MC11`, `MC13`–`MC16` (`list()` recursion depth left uncapped; `expr`/`formula`/`skim` capped), extended userspace & desktop `ME1`–`ME12`, and high-value LOWs across `boot/start.S`, `boot/main.c`, `tools/mkromfs.py`, `sc6531e-usb.c`, `sc6531e-lcdcon.c`, `sc6531e-sd.c`, `user/edit.c`, `user/sd.c`, `user/init_it2163.c`, `user/build_arm.sh`, and `tools/usb_term_rs/`.
+- **Verification:** All 5 drivers (`irq-sc6531e.c`, `timer-sc6531e.c`, `sc6531e-lcdcon.c`, `sc6531e-usb.c`, `sc6531e-sd.c`) verified byte-identical between `kernel/drivers/` and `src/drivers/misc/`.
+  - `build/sc6531e-linux.bin`: **`1,673,120 / 2,031,616` B** (`358,496` B free), SHA-256 `a605abd3473ec148a86261baf084f7593f17b474c845b61cba187ca40c288b9a`.
+  - `build/root.romfs`: `506,880` B (`vol='sc6531e-linux'`, `sb_csum=0x0`, `entries=285`, `hardlinks=229`, `bad_csum=0`, `bad_loops=0`).
+
+---
+
+## 16. `tools/usb_term.py` Reliability & Throughput Fixes
+
+- Added `poll_exit()` so `Ctrl-]` and `Ctrl+C` exit immediately while waiting in `find_dev()` or during reconnect backoff.
+- Drains up to `16` `EP_IN` packets per iteration (`15 ms` initial timeout, `1 ms` follow-up, `0 ms` `select` when saturated) and writes stdout via `write_all()` for short writes.
+- Wrapped each session in `try`/`finally` calling `usb.util.dispose_resources(dev)` to prevent leaked `libusb` handles.
+- Fixed raw-mode `stderr` warnings (`set_configuration`) to use `\r\n`, and retried up to `5` consecutive `USBTimeoutError`s around `dev.write(EP_OUT, ...)` before reconnecting.
+- Removed unused `time` import. SHA-256: `fa9d9949dd6ae904eb00bee18ba5990a9ba1d3a7e27b816fdb713e648cdacb7a`.
+
+---
+
+## 17. `tools/usb_term_rs` Performance, Headless `--cli`, & Mouse-Drag Latency
+
+- **UI & rendering optimizations:**
+  - Moved periodic `enumerate_targets()` scanning to a background thread communicating via `mpsc` (zero hitches on startup or typing).
+  - Refactored `Terminal` grid, `alt_grid`, and `FrameSnapshot` to `VecDeque<Vec<Cell>>` for O(1) full-screen scrolling with recycled `scrollback` row buffers and zero-copy `display_row()` slices.
+  - Added `dirty_rows` tracking and `TermRenderCache` (per-row cached `bg_rects`, `underlines`, `special` glyphs, and `Arc<egui::Galley>` backed by a `4,096`-entry `(char, Color32)` glyph cache).
+  - Kept `glow` `vsync: true` with event-driven `request_repaint()` so idle CPU stays near zero.
+- **Headless `--cli` mode (`src/cli.rs`):**
+  - Added `libc = "0.2"` under `[target.'cfg(unix)'.dependencies]` (already present in `Cargo.lock`; zero new downloads) and made `ctx` optional (`Option<egui::Context>`) in `backend.rs` to reuse the exact same USB/serial worker without `eframe`/`egui`.
+  - Uses a `Drop` guard (`RawGuard`) for `termios` raw mode, `\r\n` `stderr` status messages, `Ctrl-]` exit (`Ctrl+C` also exits while disconnected), and unbuffered `libc::STDOUT_FILENO` writes.
+- **Mouse-drag stutter fix (`src/backend.rs` & `src/cli.rs`):**
+  - Reordered `run_usb_loop()` to service `q_out` completions and `rx_out` submissions **before** `EP_IN` (matching `usb_term.py`).
+  - Added `coalesce_tx_queue()` to collapse consecutive SGR mouse-motion sequences (`\x1b[<32..35;X;YM`) to the latest coordinate while preserving all clicks, releases, wheel events, keystrokes, and `Ctrl+C`.
+  - Lowered `EP_IN` drain cap to **`8`** packets when `q_out.pending() > 0` and **`16`** when idle, forwarding each completed packet immediately (no `rx_batch` holdback).
+  - Cut idle sleep from `4 ms` → **`1 ms`** in `backend.rs` and idle `libc::poll()` timeout from `5 ms` → **`1 ms`** in `cli.rs`.
+- **Verification:** `cargo build --release -j2` exited `0` with zero errors and zero warnings.
+
+

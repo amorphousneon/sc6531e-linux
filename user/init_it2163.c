@@ -11,9 +11,9 @@ static int spawn_shell(const char *dev, const char *fallback,
 	int pid = vfork();
 
 	if (pid == 0) {
-		int fd = sys(NR_open, dev, 2 /* O_RDWR */, 0);
+		int fd = sys(NR_open, dev, 2 | 0400 /* O_RDWR | O_NOCTTY */, 0);
 		if (fd < 0 && fallback)
-			fd = sys(NR_open, fallback, 2, 0);
+			fd = sys(NR_open, fallback, 2 | 0400, 0);
 		if (fd < 0)
 			sys(NR_exit, 127);
 		sys(NR_setsid);
@@ -78,14 +78,16 @@ int init_it2163_main(int argc, char **argv)
 			continue;
 		}
 		if (w == usb_pid) {
-			if (((st >> 8) & 0xff) == 127)
+			if ((st & 0x7f) || ((st >> 8) & 0xff) == 127)
 				nap(1000);
 			usb_pid = spawn_shell("/dev/ttySC0", "/dev/console", usb_argv, usb_envp);
 		} else if (w == lcd_pid) {
-			if (((st >> 8) & 0xff) == 127)
+			if ((st & 0x7f) || ((st >> 8) & 0xff) == 127)
 				nap(1000);
 			lcd_pid = spawn_shell("/dev/ttyLCD0", NULL, lcd_argv, lcd_envp);
 		}
+		if (usb_pid < 0 || lcd_pid < 0)
+			nap(1000);
 	}
 }
 

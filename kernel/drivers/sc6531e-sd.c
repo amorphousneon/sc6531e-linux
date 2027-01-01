@@ -217,6 +217,8 @@ static int sdio_cmd(u32 cmd_tr, u32 arg, u32 cmd_int, u8 *data, u32 size, u32 *r
 	unsigned long deadline;
 	int ret = 0;
 
+	if (data && (size & 3u))
+		return -EINVAL;
 	sd_last_cmd = cmd_tr >> 24;
 	ret = sdio_sdclk_on();
 	if (ret) {
@@ -344,9 +346,24 @@ static int sc_sd_hw_init_locked(void)
 	writel_relaxed((readl_relaxed(clk) & ~7u) | 2u, clk);
 
 	/* SW reset + intclk sequence from fpdoom/sdio.c */
-	sdio_sw_reset();
-	sdio_intclk_on();
-	sdio_sw_reset();
+	ret = sdio_sw_reset();
+	if (ret) {
+		iounmap(eb); iounmap(slot); iounmap(clk); iounmap(pins);
+		sd_last_err = ret;
+		return ret;
+	}
+	ret = sdio_intclk_on();
+	if (ret) {
+		iounmap(eb); iounmap(slot); iounmap(clk); iounmap(pins);
+		sd_last_err = ret;
+		return ret;
+	}
+	ret = sdio_sw_reset();
+	if (ret) {
+		iounmap(eb); iounmap(slot); iounmap(clk); iounmap(pins);
+		sd_last_err = ret;
+		return ret;
+	}
 	sdio_ahb_reset();
 
 	writel_relaxed(readl_relaxed(sdio_base + SDIO_CTRL1) & ~0x26u,

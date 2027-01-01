@@ -74,7 +74,7 @@ int top_main(int c, char **v)
 	struct termios was, raw; struct topt t; const char *a[2] = { NULL, NULL }; u32 f = opts(&c, &v, "bn:d:", a), left = a[0] ? num(a[0], NULL) : ~0u, wait = a[1] ? num(a[1], NULL) * 1000 : 2000, last = 0, now, total, w = width(1), idle0 = 0, idle; int i, j, tty; struct { int fd; short ev, re; } p = { 0, 1, 0 }; u16 ws[4] = { 0 }; int batch = f & 1; char k = 0, by = 'P';
 	t.nold = 0; tty = !batch && w && term(0, &was); if (tty) { raw = was; raw.l &= ~(2 | 8); raw.cc[6] = 1; raw.cc[5] = 0; sys(NR_ioctl, 0, 0x5402, &raw); sys(NR_ioctl, 1, 0x5413, ws); ps("\033[?1049h"); }
 	if (!w) w = 80;
-	for (; left--; ) {
+	for (; left > 0; left--) {
 		int running = 0, shown; u32 el, busy;
 		t.n = 0; procs(top1, &t); now = up_ticks(); el = last ? now - last : now; if (!el) el = 1;
 		load("/proc/stat", FB, 256); idle = num(skip(FB, 4), NULL) + num(skip(FB, 5), NULL); busy = idle - idle0 > el ? 0 : 1000 - (idle - idle0) * 1000 / el; if (!last) busy = idle > el ? 0 : 1000 - idle * 1000 / el; if (busy > 1000) busy = 0;
@@ -251,7 +251,10 @@ int dmesg_main(int c, char **v)
 	if (r <= 0) return fail("dmesg", r);
 	b = (char *)sys(NR_mmap2, 0, r, 3, 0x22, -1, 0); if (BADPTR(b)) return fail("dmesg", 12);
 	r = sys(NR_syslog, f & 1 ? 4 : 3, b, r);
-	for (i = 0; i < r; i++) { if (nl && b[i] == '<') while (i < r && b[i] != '>') i++; else pc(b[i]); nl = b[i] == '\n'; }
+	for (i = 0; i < r; i++) {
+		if (nl && b[i] == '<') { while (i < r && b[i] != '>') i++; nl = 0; }
+		else { pc(b[i]); nl = b[i] == '\n'; }
+	}
 	if (f & 12) {	/* what comes from now on: "LEVEL,NUMBER,MICROSECONDS,-;TEXT" */
 		int fd = sys(NR_open, "/dev/kmsg", 0, 0); if (fd < 0) return fail("/dev/kmsg", fd);
 		sys(NR_lseek, fd, 0, 2); flush();
@@ -274,8 +277,12 @@ int sleep_main(int c, char **v)
 int timeout_main(int c, char **v)
 {
 	const char *e; u32 ms, t; int pid, st = 0; struct ts a, b; volatile long err = 0; const char *n; if (c < 3) return usage();
-	n = whereis(v[2], FB); ms = num(v[1], &e); ms = *e == 'm' ? ms * 60000 : *e == 'h' ? ms * 3600000 : ms * 1000; if (*e == '.') ms += (e[1] - '0') * 100;
-	flush(); sys(NR_clock_gettime, 1, &a); if (!(pid = vfork())) { err = sys(NR_execve, n, v + 2, environ); sys(NR_exit, 127); } if (err) return fail(v[2], err) + 126;
+	n = whereis(v[2], FB); ms = num(v[1], &e); ms = *e == 'm' ? ms * 60000 : *e == 'h' ? ms * 3600000 : ms * 1000;
+	if (*e == '.' && e[1] >= '0' && e[1] <= '9') ms += (u32)(e[1] - '0') * 100;
+	flush(); sys(NR_clock_gettime, 1, &a);
+	if (!(pid = vfork())) { err = sys(NR_execve, n, v + 2, environ); sys(NR_exit, 127); }
+	if (pid < 0) return fail("vfork", pid);
+	if (err) return fail(v[2], err) + 126;
 	while (!sys(NR_wait4, pid, &st, 1, 0)) { sys(NR_clock_gettime, 1, &b); t = (u32)(b.s - a.s) * 1000 + ((int)b.ns - (int)a.ns) / 1000000; if (t >= ms) { sys(NR_kill, pid, t > ms + 2000 ? 9 : 15); if (t > ms + 2100) { sys(NR_wait4, pid, &st, 0, 0); return 124; } } nap(t < 200 ? 10 : 50); }
 	return st & 127 ? 124 : st >> 8 & 255;
 }
@@ -326,7 +333,7 @@ int watch_main(int c, char **v)
 	const char *a[1] = { "2" }; char *s[] = { "sh", "-c", NULL, NULL }, rb[80]; const char *rule = tzrule(rb); u32 f, l = 0, k, i; struct ts t; struct when w;
 	f = opts(&c, &v, "n:t", a); if (!c) return usage();
 	for (i = 0; i < (u32)c && l < 500; i++) { k = strlen(v[i]); if (l + k > 500) break; memcpy(FB + l, v[i], k); l += k; FB[l++] = ' '; } FB[l ? l - 1 : 0] = 0; s[2] = FB;
-	for (;;) { sys(NR_clock_gettime, 0, &t); when(t.s, rule, &w); ps("\033[H\033[2J"); if (!(f & 2)) { pf("Every %ss: %s    ", a[0], FB); stamp("%a %b %e %T %Y", t.s, &w); ps("\n\n"); } if (run(s) == 130) return 0; { const char *e; u32 ms = num(a[0], &e) * 1000; if (*e == '.') ms += num(e + 1, NULL) * 100; nap(ms ? ms : 100); } }
+	for (;;) { sys(NR_clock_gettime, 0, &t); when(t.s, rule, &w); ps("\033[H\033[2J"); if (!(f & 2)) { pf("Every %ss: %s    ", a[0], FB); stamp("%a %b %e %T %Y", t.s, &w); ps("\n\n"); } if (run(s) == 130) return 0; { const char *e; u32 ms = num(a[0], &e) * 1000, m = 100; if (*e == '.') while (*++e >= '0' && *e <= '9') { if (m) ms += (u32)(*e - '0') * m, m /= 10; } nap(ms ? ms : 100); } }
 }
 /* ---- power ---- */
 static void power_msg(const char *msg)
@@ -350,7 +357,8 @@ int reboot_main(int c, char **v)	/* reboot, poweroff, halt, shutdown */
 	int i, off = me[0] != 'r';
 	for (i = 1; i < c; i++) {
 		if (!strcmp(v[i], "-r")) off = 0;
-		else if (!strcmp(v[i], "-h") || !strcmp(v[i], "-P") || !strcmp(v[i], "-f") || !strcmp(v[i], "now") || !strcmp(v[i], "+0")) ;
+		else if (!strcmp(v[i], "-h") || !strcmp(v[i], "-P")) off = 1;
+		else if (!strcmp(v[i], "-f") || !strcmp(v[i], "now") || !strcmp(v[i], "+0")) ;
 		else return usage();
 	}
 	power_msg(off ? "\r\nPowering off...\r\n" : "\r\nRebooting...\r\n");
@@ -438,14 +446,14 @@ int neofetch_main(int c, char **v)
 		#define L(k) "\033[1;32m" k "\033[0m: "
 		if (i == 0) pf("\033[1;32mroot\033[0m@\033[1;32m%s\033[0m", u[1]);
 		if (i == 1) { u32 k = 5 + strlen(u[1]); while (k--) pc('-'); }
-		if (i == 2) pf(L("OS") "sc6531e-linux 0.1 armv5tejl");
+		if (i == 2) pf(L("OS") "sc6531e-linux " VERSION " armv5tejl");
 		if (i == 3) ps(L("Host") "itel it2163 (Spreadtrum SC6531E)");
 		if (i == 4) pf(L("Kernel") "%s", u[2]);
 		if (i == 5) pf(L("Uptime") "%u hours, %u mins", (u32)t.s / 3600, (u32)t.s / 60 % 60);
 		if (i == 6) { u32 k = 0; for (p = applets; p->name; p++) k++; pf(L("Commands") "%u, all built in", k); }
 		if (i == 7) ps(L("CPU") "ARM926EJ-S @ 208 MHz (4 MiB PSRAM)");
 		if (i == 8) pf(L("Memory") "%uKiB / %uKiB", tot - fr, tot);
-		if (i == 9 && sys(NR_statfs64, "/data", 88, &s) >= 0) pf(L("Disk") "%uKiB / %uKiB", (u32)(s.blocks - s.bfree) * (s.bs / 1024), (u32)s.blocks * (s.bs / 1024));
+		if (i == 9 && sys(NR_statfs64, "/data", 88, &s) >= 0) { u32 used_kb = (u32)(((u64)(s.blocks - s.bfree) * (u64)s.bs) / 1024ull), tot_kb = (u32)(((u64)s.blocks * (u64)s.bs) / 1024ull); pf(L("Disk") "%uKiB / %uKiB", used_kb, tot_kb); }
 		if (i == 10) ps(L("Author") "AmorphousNeon"); if (i == 11) for (tot = 0; tot < 8; tot++) pf("\033[4%um   ", tot);
 		ps("\033[0m\n");
 	}

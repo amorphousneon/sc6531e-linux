@@ -180,6 +180,7 @@ static int save(const char *to)	/* a new file takes the old one's place, so a po
 	if (sys(NR_stat64, to, &st) >= 0) mode = st.mode & 0777;
 	if ((fd = sys(NR_open, tmp, 01101, mode)) < 0) return note = fd == -30 ? "Cannot write here: this part of the system is read-only" : "Cannot write here", -1;
 	for (k = 0; k < n && (r = sys(NR_write, fd, t + k, n - k)) > 0; k += r) ;
+	if (k < n && r == 0) r = -28;
 	if (r >= 0 && n && t[n - 1] != '\n') r = sys(NR_write, fd, "\n", 1) == 1 ? 1 : -1;	/* the last line ends with a newline, as with nano elsewhere */
 	sys(NR_close, fd);
 	if (r >= 0) r = sys(NR_rename, tmp, to); else sys(NR_unlink, tmp);
@@ -368,11 +369,11 @@ int edit_main(int c, char **v)
 	if (!term(0, &was)) return fail("standard input", 25);
 	path = name; name[0] = 0; if (c > 1) { if (strlen(v[1]) > 119) return fail(v[1], 36); memcpy(name, v[1], strlen(v[1]) + 1); }
 	room = 4096; fd = name[0] ? sys(NR_open, path, 0, 0) : -2;
-	if (fd >= 0) { sys(NR_stat64, path, &st); if (ISDIR(st.mode)) return fail(path, 21); while (room < (u32)st.size + 1024) room += 4096; }
+	if (fd >= 0) { sys(NR_stat64, path, &st); if (ISDIR(st.mode)) { sys(NR_close, fd); return fail(path, 21); } while (room < (u32)st.size + 1024) room += 4096; }
 	else if (fd != -2) return fail(path, fd);
 	else note = vi && name[0] ? "[New File]" : "New File";
-	r = sys(NR_mmap2, 0, room, 3, 0x22, -1, 0); if (BADPTR(r)) return fail(path, r);
-	t = (char *)r; r = sys(NR_mmap2, 0, 4096, 3, 0x22, -1, 0); if (BADPTR(r)) return fail(path, r); clip = (char *)r;
+	r = sys(NR_mmap2, 0, room, 3, 0x22, -1, 0); if (BADPTR(r)) { if (fd >= 0) sys(NR_close, fd); return fail(path, r); }
+	t = (char *)r; r = sys(NR_mmap2, 0, 4096, 3, 0x22, -1, 0); if (BADPTR(r)) { if (fd >= 0) sys(NR_close, fd); sys(NR_munmap, t, room); return fail(path, r); } clip = (char *)r;
 	if (fd >= 0) { while (n < room && (r = sys(NR_read, fd, t + n, room - n)) > 0) n += r; sys(NR_close, fd); }
 	raw = was; raw.i = 0; raw.l = 0; raw.cc[6] = 1; raw.cc[5] = 0; sys(NR_ioctl, 0, 0x5402, &raw); resized();
 	if (line) cur = line == ~0u ? n : linepos(line);

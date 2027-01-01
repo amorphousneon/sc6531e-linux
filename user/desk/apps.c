@@ -49,14 +49,14 @@ static int quietly(const char *a, const char *b, const char *c, const char *d)	/
 	const char *v[5] = { a, b, c, d, NULL }; char path[24]; int pid, st = -1; fmt(path, "/bin/%s", a);
 	if (!(pid = vfork())) { int n = sys(NR_open, "/dev/null", 2, 0); if (n >= 0) sys(NR_dup2, n, 0), sys(NR_dup2, n, 1), sys(NR_dup2, n, 2); sys(NR_execve, path, v, environ); sys(NR_exit, 127); } if (pid < 0) return -1; while (sys(NR_wait4, pid, &st, 0, 0) == -4) ; return st;
 }
-static void fask(struct win *w, int what) { struct files *t = F(w); t->ask[0] = 0; if (what == 2) { const char *n = t->pool + t->at[t->sel]; if (t->sel >= t->n) return; if (strlen(n) > 42) { say("This name is too long to change it here."); return; } memcpy(t->ask, n, strlen(n) + 1); } t->asking = what; redraw(w); }
+static void fask(struct win *w, int what) { struct files *t = F(w); t->ask[0] = 0; if (what == 2) { const char *n; if (t->sel < 0 || t->sel >= t->n) return; n = t->pool + t->at[t->sel]; if (strlen(n) > 42) { say("This name is too long to change it here."); return; } memcpy(t->ask, n, strlen(n) + 1); } t->asking = what; redraw(w); }
 static void fdone(struct win *w)	/* a name was typed */
 {
 	struct files *t = F(w); char p[256], o[256], n[44]; int what = t->asking; struct stat64 st; long r; t->asking = 0; redraw(w); memcpy(n, t->ask, 44); if (!n[0]) return; if (strchr(n, '/')) { say("A name has no / in it."); return; } if (!*join(p, t->dir, n)) return;
 	if (what == 2 && !strcmp(n, t->pool + t->at[t->sel])) return; if (sys(NR_stat64, p, &st) >= 0) { say("There is something with this name already."); return; }
 	if (what == 1) r = sys(NR_mkdir, p, 0755); else if (what == 2) { join(o, t->dir, t->pool + t->at[t->sel]); r = sys(NR_rename, o, p); } else if ((r = sys(NR_open, p, 1 | 0100 | 0200, 0644)) >= 0) sys(NR_close, r); if (r < 0) { say("This place cannot be written."); return; } fread_(w, t->dir, n); redraw(w); if (what == 3) launch(program(n) ? APP_CODE : APP_EDIT, p);
 }
-static void ftake(struct win *w, int move) { struct files *t = F(w); char m[80], s[40]; const char *n = t->pool + t->at[t->sel]; if (t->sel >= t->n || !*join(t->src, t->dir, n)) return; t->move = move; { u32 l = strlen(n); if (l > 39) l = 39; memcpy(s, n, l); s[l] = 0; } say(fmt(m, "%s: go to a folder and paste it.", s)); redraw(w); }
+static void ftake(struct win *w, int move) { struct files *t = F(w); char m[80], s[40]; const char *n; if (t->sel < 0 || t->sel >= t->n) return; n = t->pool + t->at[t->sel]; if (!*join(t->src, t->dir, n)) return; t->move = move; { u32 l = strlen(n); if (l > 39) l = 39; memcpy(s, n, l); s[l] = 0; } say(fmt(m, "%s: go to a folder and paste it.", s)); redraw(w); }
 static void fput(struct win *w)	/* keeps what is there: the new one gets a -2 */
 {
 	struct files *t = F(w); char p[256], n[NAMELEN + 8]; const char *o = last_(t->src), *dot; u32 l = strlen(t->src), k; int i; struct stat64 st; if (!t->src[0]) { say("Copy or cut something first."); return; } if (!strncmp(t->dir, t->src, l) && (!t->dir[l] || t->dir[l] == '/')) { say("A folder cannot be put into itself."); return; }
@@ -67,7 +67,7 @@ static void fput(struct win *w)	/* keeps what is there: the new one gets a -2 */
 static void fdel(struct win *w)
 {
 	struct files *t = F(w); char p[256], m[80]; int k = t->sel; long r; if (k >= t->n) return; if (!t->sure) { char s[40]; const char *q = t->pool + t->at[k]; u32 l = strlen(q); if (l > 39) l = 39; memcpy(s, q, l); s[l] = 0; say(fmt(m, "Delete %s? Once more to confirm.", s)); t->sure = 1; return; }
-	join(p, t->dir, t->pool + t->at[k]); r = t->sure == 2 ? quietly("rm", "-r", p, NULL) : t->type[k] == 1 ? sys(NR_rmdir, p) : sys(NR_unlink, p); if (r == -39) { say("This folder is not empty. Once more deletes it with all that is in it."); t->sure = 2; return; } say(r ? "It cannot be deleted." : "Deleted."); fread_(w, t->dir, NULL); t->sel = k < t->n ? k : t->n ? t->n - 1 : 0; redraw(w);
+	join(p, t->dir, t->pool + t->at[k]); r = t->sure == 2 ? quietly("rm", "-r", p, NULL) : t->type[k] == 1 ? sys(NR_rmdir, p) : sys(NR_unlink, p); if (r == -39) { say("This folder is not empty. Once more deletes it with all that is in it."); t->sure = 2; return; } t->sure = 0; say(r ? "It cannot be deleted." : "Deleted."); fread_(w, t->dir, NULL); t->sel = k < t->n ? k : t->n ? t->n - 1 : 0; redraw(w);
 }
 static void fkey(struct win *w, int k)
 {
@@ -231,7 +231,7 @@ out:	sys(NR_close, p->fd);
 }
 static int iopen(struct win *w, const char *a) { if (!(w->data = get(4096))) return -1; if (a && strlen(a) < 184) { memcpy(I(w)->path, a, strlen(a) + 1); retitle(w, last_(a)); } iload(w); return 0; }
 static void istep(struct win *w, int back_)	/* the next picture in the same directory */
-{ struct pic *p = I(w); char dir[184], n[NAMELEN], before[NAMELEN], first[NAMELEN], *q; int cur = 0, got = 0; memcpy(dir, p->path[0] ? p->path : "/root/x", p->path[0] ? 184 : 8); q = dir + (last_(dir) - dir); { char me_[NAMELEN]; memcpy(me_, q, strlen(q) + 1); if (q > dir + 1) q--; *q = 0; n[0] = before[0] = first[0] = 0; while (nextname(dir, NULL, n, n) == 1) { if (!picture(n)) continue; if (!first[0]) memcpy(first, n, NAMELEN); if (cur && !back_) { memcpy(before, n, NAMELEN); got = 1; break; } if (!strcmp(n, me_)) { cur = 1; if (back_) { got = before[0]; break; } } else if (back_ || !p->path[0]) { memcpy(before, n, NAMELEN); if (!p->path[0]) { got = 1; break; } } } if (!got) { if (!first[0]) { say("No pictures in this folder (PGM and PPM are understood)."); return; } memcpy(before, first, NAMELEN); } join(p->path, dir, before); } retitle(w, before); iload(w); redraw(w); }
+{ struct pic *p = I(w); char dir[184], n[NAMELEN], before[NAMELEN], first[NAMELEN], *q; int cur = 0, got = 0; memcpy(dir, p->path[0] ? p->path : "/root/x", p->path[0] ? 184 : 8); q = dir + (last_(dir) - dir); { char me_[NAMELEN]; u32 ql = strlen(q); if (ql >= sizeof me_) ql = sizeof me_ - 1; memcpy(me_, q, ql); me_[ql] = 0; if (q > dir + 1) q--; *q = 0; n[0] = before[0] = first[0] = 0; while (nextname(dir, NULL, n, n) == 1) { if (!picture(n)) continue; if (!first[0]) memcpy(first, n, NAMELEN); if (cur && !back_) { memcpy(before, n, NAMELEN); got = 1; break; } if (!strcmp(n, me_)) { cur = 1; if (back_) { got = before[0]; break; } } else if (back_ || !p->path[0]) { memcpy(before, n, NAMELEN); if (!p->path[0]) { got = 1; break; } } } if (!got) { if (!first[0]) { say("No pictures in this folder (PGM and PPM are understood)."); return; } memcpy(before, first, NAMELEN); } join(p->path, dir, before); } retitle(w, before); iload(w); redraw(w); }
 static void idraw(struct win *w, int x, int y, int cw, int ch)
 {
 	struct pic *p = I(w); int i, j; char b[60]; back(x, y, cw, ch); fill(x, y, cw, ch - 1, INK);

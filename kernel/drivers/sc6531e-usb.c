@@ -230,9 +230,9 @@ static void sc_set_backlight_pct(u32 pct)
 		return;
 	if (pct > 100u)
 		pct = 100u;
-	bl_pct = pct;
 	val = (pct * 16u + 50u) / 100u;
 	spin_lock_irqsave(&adi_lock, flags);
+	bl_pct = pct;
 	if (!sc_adi_read_checked(ADI_WHTLED_CTRL, &cur)) {
 		tmp = cur & ~0x1fu;
 		if (!val)
@@ -255,12 +255,13 @@ static ssize_t bl_proc_read(struct file *f, char __user *buf, size_t len, loff_t
 static ssize_t bl_proc_write(struct file *f, const char __user *buf, size_t len, loff_t *ppos)
 {
 	char tmp[16];
-	size_t n = min(len, sizeof(tmp) - 1);
 	u32 pct;
 
-	if (copy_from_user(tmp, buf, n))
+	if (len >= sizeof(tmp))
+		return -EINVAL;
+	if (copy_from_user(tmp, buf, len))
 		return -EFAULT;
-	tmp[n] = '\0';
+	tmp[len] = '\0';
 	if (kstrtou32(strim(tmp), 10, &pct))
 		return -EINVAL;
 	sc_set_backlight_pct(pct);
@@ -650,11 +651,8 @@ static struct console sc_console = {
 static ssize_t pico_read(struct file *f, char __user *buf, size_t len, loff_t *p)
 {
 	static const char msg[] = "ok\n";
-	size_t n = min(len, sizeof(msg) - 1);
 
-	if (copy_to_user(buf, msg, n))
-		return -EFAULT;
-	return n;
+	return simple_read_from_buffer(buf, len, p, msg, sizeof(msg) - 1);
 }
 
 static ssize_t pico_write(struct file *f, const char __user *buf, size_t len, loff_t *p)

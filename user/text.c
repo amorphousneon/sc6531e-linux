@@ -339,7 +339,7 @@ int sed_main(int c, char **v)
 			if (!gone && !quiet) pf("%s\n", LB);
 			if (add_) pf("%s\n", add_);
 		}
-		if (inplace) { flush(); sys(NR_close, out); ofd = 1; { struct stat64 st; if (sys(NR_stat64, v[i - 1], &st) >= 0) sys(NR_chmod, tmp, st.mode & 0777); } if ((r = sys(NR_rename, tmp, v[i - 1])) < 0) fail(v[i - 1], r); }
+		if (inplace) { flush(); sys(NR_close, out); ofd = 1; if (r < 0 || quit) { sys(NR_unlink, tmp); } else { struct stat64 st; if (sys(NR_stat64, v[i - 1], &st) >= 0) sys(NR_chmod, tmp, st.mode & 0777); if ((r = sys(NR_rename, tmp, v[i - 1])) < 0) fail(v[i - 1], r); } }
 		if (quit && !inplace) break;
 	}
 	return 0;
@@ -458,9 +458,10 @@ int wc_main(int c, char **v)
 }
 int tee_main(int c, char **v)
 {
-	int fd[6], n = 0, i; u32 f = opts(&c, &v, "ai", NULL); long r; int ret = 0;
-	for (i = 0; i < c && n < 6; i++) if ((fd[n] = sys(NR_open, v[i], 0101 | (f & 1 ? 02000 : 01000), 0644)) < 0) ret = fail(v[i], fd[n]); else n++;
-	while ((r = sys(NR_read, 0, scratch, 1024)) > 0) { sys(NR_write, 1, scratch, r); for (i = 0; i < n; i++) if (sys(NR_write, fd[i], scratch, r) != r) ret = fail(v[i], 28); }
+	int fd[6], idx[6], n = 0, i; u32 f = opts(&c, &v, "ai", NULL); long r; int ret = 0;
+	for (i = 0; i < c && n < 6; i++) { int d = sys(NR_open, v[i], 0101 | (f & 1 ? 02000 : 01000), 0644); if (d < 0) ret = fail(v[i], d); else fd[n] = d, idx[n++] = i; }
+	while ((r = sys(NR_read, 0, scratch, 1024)) > 0) { sys(NR_write, 1, scratch, r); for (i = 0; i < n; i++) if (sys(NR_write, fd[i], scratch, r) != r) ret = fail(v[idx[i]], 28); }
+	for (i = 0; i < n; i++) sys(NR_close, fd[i]);
 	return ret;
 }
 /* ---- sort, uniq, cut, tr ---- */

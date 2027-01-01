@@ -37,7 +37,7 @@ static void palette(void)
 void *get(u32 n) { long p = sys(NR_mmap2, 0, n, 3, 0x22, -1, 0); return BADPTR(p) ? NULL : (void *)p; } void giveback(void *p, u32 n) { if (p) sys(NR_munmap, p, n); }
 /* ---- to the terminal ---- */
 static char out[1024]; static u32 nout; static int px, py, pf_, pb_, pa_;	/* where the terminal is and how it writes */
-static void send(void) { u32 i = 0; long r; while (i < nout && (r = sys(NR_write, 1, out + i, nout - i)) > 0) i += r; sent += nout; nout = 0; }
+static void send(void) { u32 i = 0; long r; while (i < nout) { r = sys(NR_write, 1, out + i, nout - i); if (r > 0) i += (u32)r; else if (r == -4) continue; else break; } sent += nout; nout = 0; }
 static void oc(int c) { if (nout == sizeof out) send(); out[nout++] = c; } void os(const char *s) { while (*s) oc(*s++); }
 static void on(u32 v) { char b[12], *p = b + 11; *p = 0; do *--p = '0' + v % 10; while (v /= 10); os(p); }
 static void colour(int c, int bg) { oc(bg ? '4' : '3'); os("8;"); if (deep == 2) { os("2;"); on(rgb[c][0]); oc(';'); on(rgb[c][1]); oc(';'); on(rgb[c][2]); } else os("5;"), on(near_[c]); }
@@ -122,7 +122,7 @@ static int behind_all(int x, int y, int pw, int ph)	/* one half cell of the wall
 void wall(void) { int x, y; for (y = clip.y; y < clip.y + clip.h; y++) for (x = clip.x; x < clip.x + clip.w; x++) { int a = behind_all(x, 2 * y, W, 2 * H), b = behind_all(x, 2 * y + 1, W, 2 * H); put(x, y, a == b ? ' ' : HALF, a, b); } }
 char *fmt(char *b, const char *s, ...)
 {
-	va_list ap; char *o = b, t[12]; va_start(ap, s); for (; *s; s++) { const char *q; int w = 0, left = 0, n; char pad = ' '; if (*s != '%') { *o++ = *s; continue; } if (*++s == '-') left = 1, s++; if (*s == '0') pad = '0', s++; while (*s >= '0' && *s <= '9') w = w * 10 + *s++ - '0';
+	va_list ap; char *o = b, t[12]; va_start(ap, s); for (; *s; s++) { const char *q; int w = 0, left = 0, n; char pad = ' '; if (*s != '%') { *o++ = *s; continue; } if (!*++s) break; if (*s == '-') left = 1, s++; if (*s == '0') pad = '0', s++; while (*s >= '0' && *s <= '9') w = w * 10 + *s++ - '0'; if (!*s) break;
 		if (*s == 's') q = va_arg(ap, char *); else if (*s == 'c') t[0] = va_arg(ap, int), t[1] = 0, q = t; else if (*s == 'd') { int v = va_arg(ap, int), g = v < 0; u32 u = g ? -v : v; char *p = t + 11; *p = 0; do *--p = '0' + u % 10; while (u /= 10); if (g) *--p = '-'; q = p; } else { *o++ = *s; continue; }
 		n = w - (int)strlen(q); if (!left) while (n-- > 0) *o++ = pad; while (*q) *o++ = *q++; if (left) while (n-- > 0) *o++ = ' '; } *o = 0; va_end(ap); return b;
 }

@@ -63,6 +63,8 @@ def build_romfs(root_dir, volume='i2163linux', align=32):
             elif name.startswith('@') and ',' in name:
                 # PicoLinux device node marker: @name,c,major,minor
                 parts = name[1:].split(',')
+                if len(parts) != 4 or parts[1] not in ('c', 'b'):
+                    continue
                 disp = parts[0]
                 ftype = 5 if parts[1] == 'c' else 4
                 maj, minr = int(parts[2]), int(parts[3])
@@ -128,7 +130,7 @@ def build_romfs(root_dir, volume='i2163linux', align=32):
                 buf.extend(pad_payload)
 
             # Update header checksum (covers header + filename, up to first 512B)
-            h_end = off + 16 + len(name_b)
+            h_end = off + min(512, 16 + len(name_b))
             cs = csum(bytes(buf[off:h_end]))
             struct.pack_into('>I', buf, off + 12, cs)
 
@@ -145,7 +147,7 @@ def build_romfs(root_dir, volume='i2163linux', align=32):
             end = buf.index(b'\x00', off + 16)
             h_end = ((end + 1) + 15) & ~15
             struct.pack_into('>I', buf, off + 12, 0)
-            cs = csum(bytes(buf[off:h_end]))
+            cs = csum(bytes(buf[off:off + min(512, h_end - off)]))
             struct.pack_into('>I', buf, off + 12, cs)
             ft = nxt & 7
             if ft == 1:

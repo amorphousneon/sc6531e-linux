@@ -276,7 +276,7 @@ static void call(void)
 	s = (char *)get(g, k == 1 || k == 5 ? "path" : "command");
 	if (k == 5) {	/* both are looked up before their escapes go, because that breaks the text around them */
 		char *c = (char *)get(g, "content"); const char *x = get(g, "append"), *y = get(g, "executable"); int add = x && *x == 't', run_ = y && *y == 't';
-		n = text(c); if (n < 0 || text(s) < 1) { tell("path and content are needed, as texts", NULL, 1); return; }
+		long pl; n = text(c); pl = text(s); if (n < 0 || pl < 1 || strlen(s) != (u32)pl) { tell("path and content are needed, with no zero bytes in path", NULL, 1); return; }
 		put(s, c, n, add, run_); return;
 	}
 	{ u32 from = number(g, "offset", 0, ~0u), len = number(g, "length", 8000, 60000);

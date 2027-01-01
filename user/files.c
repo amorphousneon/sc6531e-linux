@@ -75,8 +75,8 @@ static int ls_dir(char *path, u32 f, int color, u32 width, int title)
 {
 	long r, o; int fd = sys(NR_open, path, 040000, 0), ret = 0; u32 size = 8192, end = 0, n = 0, i, j, gap, max = 0, len = strlen(path), cols, rows, now = 0; char *b, rb[80]; u32 *at; struct ts t; const char *rule = NULL;
 	if (fd < 0) return fail(path, fd);
-	b = (char *)sys(NR_mmap2, 0, size, 3, 0x22, -1, 0); if (BADPTR(b)) return fail(path, 12);
-	while ((r = sys(NR_getdents64, fd, IO, IOLEN)) > 0)
+	b = (char *)sys(NR_mmap2, 0, size, 3, 0x22, -1, 0); if (BADPTR(b)) { sys(NR_close, fd); return fail(path, 12); }
+	while ((r = sys(NR_getdents64, fd, IO, IOLEN)) > 0 && !ret)
 		for (o = 0; o < r; ) {
 			struct dirent64 *e = (void *)(IO + o); u32 l = strlen(e->name), key = 0; struct stat64 st; o += e->reclen;
 			if (e->name[0] == '.' && !(f & L_a) && (!(f & L_A) || !e->name[1] || (e->name[1] == '.' && !e->name[2]))) continue;
@@ -374,7 +374,7 @@ int df_main(int c, char **v)
 		dev = p; if (!(q = strchr(p, '\n'))) break; *q = 0; dir = strchr(dev, ' '); if (!dir) break; *dir++ = 0; if ((p = strchr(dir, ' '))) *p++ = 0; else continue; if (strchr(p, ' ')) *strchr(p, ' ') = 0;
 		for (hit = !c, i = 0; i < c; i++) { u32 l = strlen(dir); if (!strncmp(v[i], dir, l) && (l == 1 || !v[i][l] || v[i][l] == '/')) hit = 1; }
 		if (!hit || sys(NR_statfs64, dir, 88, &s) < 0 || !s.blocks || strstr(dir, "/root") || !strcmp(dir, "/etc")) continue;
-		u32 t = (u32)s.blocks * (s.bs / 1024) + (u32)s.blocks * (s.bs % 1024) / 1024, av = (u32)s.bavail * (s.bs / 1024), u = t - ((u32)s.bfree * (s.bs / 1024));
+		u32 t = (u32)(((u64)s.blocks * (u64)s.bs) / 1024ull), av = (u32)(((u64)s.bavail * (u64)s.bs) / 1024ull), fr = (u32)(((u64)s.bfree * (u64)s.bs) / 1024ull), u = t > fr ? t - fr : 0;
 		if (f & 1) human(t, 1, a), human(u, 1, b), human(av, 1, d); else a[0] = 0;
 		pf("%-14s ", dev); if (f & 4) pf("%-5s", p); dev = "";
 		if (f & 1) pf("%s%9s %8s %9s %3u%% %s\n", dev, a, b, d, u + av ? (u * 100 + u + av - 1) / (u + av) : 0, dir); else pf("%s%9u %8u %9u %3u%% %s\n", dev, t, u, av, u + av ? (u * 100 + u + av - 1) / (u + av) : 0, dir);
@@ -404,7 +404,7 @@ int readlink_main(int c, char **v)	/* also realpath */
 		struct stat64 st; char *b; if (setpath(PB, v[0])) return 1;
 		if ((r = sys(NR_stat64, PB, &st)) < 0) return fail(v[0], r);
 		if (ISDIR(st.mode)) { if ((r = sys(NR_chdir, PB)) < 0) return fail(v[0], r); sys(NR_getcwd, PB2, PATHLEN); pf("%s\n", PB2); return 0; }
-		while ((r = sys(NR_readlink, PB, PB2, PATHLEN - 1)) > 0) { PB2[r] = 0; if (PB2[0] == '/') memcpy(PB, PB2, r + 1); else { b = (char *)base(PB); *b = 0; if (strlen(PB) + r >= PATHLEN) return fail(v[0], 36); memcpy(b, PB2, r + 1); } }
+		{ int hops = 0; while ((r = sys(NR_readlink, PB, PB2, PATHLEN - 1)) > 0) { if (++hops > 40) return fail(v[0], 40); PB2[r] = 0; if (PB2[0] == '/') memcpy(PB, PB2, r + 1); else { b = (char *)base(PB); *b = 0; if (strlen(PB) + r >= PATHLEN) return fail(v[0], 36); memcpy(b, PB2, r + 1); } } }
 		memcpy(IO, base(PB), strlen(base(PB)) + 1); b = (char *)base(PB); if (b != PB) { *b = 0; if ((r = sys(NR_chdir, PB)) < 0) return fail(v[0], r); }
 		sys(NR_getcwd, PB2, PATHLEN); pf("%s%s%s\n", PB2, PB2[1] ? "/" : "", IO); return 0;
 	}

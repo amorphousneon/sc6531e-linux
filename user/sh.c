@@ -65,6 +65,7 @@ static void subst(int end); static void dollar(int q);
 /* ---- $((..)): what C has, on 32-bit integers ---- */
 static const char *ex;
 static void exsp(void) { while (*ex == ' ' || *ex == '\t' || *ex == '\n') ex++; }
+static int expr_depth;
 static int expr(int min);
 static int assign(const char *n, u32 l, int v)
 { char b[48], *q = b + 47; u32 x = v < 0 ? -v : v; if (l > 30) return v; *q = 0; do *--q = '0' + x % 10; while (x /= 10); if (v < 0) *--q = '-'; *--q = '='; q -= l; memcpy(q, n, l); setvar(q); return v; }
@@ -83,40 +84,46 @@ static int prim(void)
 	exsp();
 	if (*ex == '=' && ex[1] != '=') { ex++; return assign(n, l, expr(0)); }
 	if (ex[0] == ex[1] && (*ex == '+' || *ex == '-')) { assign(n, l, v + (*ex == '+' ? 1 : -1)); ex += 2; return v; }
-	if (ex[1] == '=' && *ex && strchr("+-*/%", *ex)) { int op = *ex, r; ex += 2; r = expr(0); if (!r && (op == '/' || op == '%')) { intr = 1; return 0; } return assign(n, l, op == '+' ? v + r : op == '-' ? v - r : op == '*' ? v * r : op == '/' ? v / r : v % r); }
+	if (ex[1] == '=' && *ex && strchr("+-*/%", *ex)) { int op = *ex, r; ex += 2; r = expr(0); if (!r && (op == '/' || op == '%')) { intr = 1; return 0; } if ((op == '/' || op == '%') && v == (-2147483647 - 1) && r == -1) return assign(n, l, op == '/' ? v : 0); return assign(n, l, op == '+' ? v + r : op == '-' ? v - r : op == '*' ? v * r : op == '/' ? v / r : v % r); }
 	return v;
 }
 static int expr(int min)
 {
-	static const char ops[] = "||\1&&\2==\6!=\6<=\7>=\7<<\10>>\10**\13|\0\3^\0\4&\0\5<\0\7>\0\7+\0\11-\0\11*\0\12/\0\12%\0\12"; int v = prim(), r, i;
+	static const char ops[] = "||\1&&\2==\6!=\6<=\7>=\7<<\10>>\10**\13|\0\3^\0\4&\0\5<\0\7>\0\7+\0\11-\0\11*\0\12/\0\12%\0\12"; int v, r, i;
+	if (++expr_depth > 64) { intr = 1; expr_depth--; return 0; }
+	v = prim();
 	for (;;) {
 		exsp();
 		for (i = 0; i < (int)sizeof ops - 1; i += 3) if (ex[0] == ops[i] && (!ops[i + 1] || ex[1] == ops[i + 1])) break;
 		if (i >= (int)sizeof ops - 1) break;
-		if (ops[i + 2] <= min) return v;
+		if (ops[i + 2] <= min) { expr_depth--; return v; }
 		ex += ops[i + 1] ? 2 : 1; r = expr(ops[i + 2] - (i == 24));
 		switch (i / 3) {
 		case 0: v = v || r; break; case 1: v = v && r; break; case 2: v = v == r; break; case 3: v = v != r; break;
-		case 4: v = v <= r; break; case 5: v = v >= r; break; case 6: v <<= r; break; case 7: v >>= r; break;
-		case 8: { int b = v; for (v = 1; r > 0; r--) v *= b; break; }
+		case 4: v = v <= r; break; case 5: v = v >= r; break;
+		case 6: v = (r >= 0 && r < 32) ? (int)((u32)v << r) : 0; break;
+		case 7: v = (r >= 0 && r < 32) ? (v >> r) : (v < 0 ? -1 : 0); break;
+		case 8: { int b = v; if (r < 0) v = 0; else if (r > 64) { intr = 1; v = 0; } else for (v = 1; r > 0; r--) v = (int)((u32)v * (u32)b); break; }
 		case 9: v |= r; break; case 10: v ^= r; break; case 11: v &= r; break; case 12: v = v < r; break; case 13: v = v > r; break;
 		case 14: v += r; break; case 15: v -= r; break; case 16: v *= r; break;
-		default: if (!r) { bad("division by zero"); intr = 1; return 0; } v = ops[i] == '/' ? v / r : v % r;
+		default: if (!r) { bad("division by zero"); intr = 1; expr_depth--; return 0; } if (v == (-2147483647 - 1) && r == -1) v = ops[i] == '/' ? v : 0; else v = ops[i] == '/' ? v / r : v % r;
 		}
 	}
-	if (!min && *ex == '?') { int a, b; ex++; a = expr(0); exsp(); if (*ex == ':') ex++; else intr = 1; b = expr(0); return v ? a : b; }
-	return v;
+	if (!min && *ex == '?') { int a, b; ex++; a = expr(0); exsp(); if (*ex == ':') ex++; else intr = 1; b = expr(0); expr_depth--; return v ? a : b; }
+	expr_depth--; return v;
 }
+static int form_depth;
 static char *formula(int end)		/* the text up to `end`, with the values of $X */
 {
 	char *mark = ap; int depth = 0;
+	if (++form_depth > 32) { intr = 1; form_depth--; return mark; }
 	while (*p) {
 		if (*p == end && !depth) break;
 		if (*p == '(') depth++;
 		if (*p == ')') depth--;
 		if (*p == '$') dollar(1); else put(*p++);
 	}
-	return mark;
+	form_depth--; return mark;
 }
 static void arith(void)			/* p is at the second parenthesis */
 {
@@ -257,13 +264,15 @@ static char *expand(char *w, const char *prev)
 static int isend(int c) { return c < 63 ? c >= 0 && ((c < 32 ? 0x2601u : 0x58000341u) >> (c & 31) & 1) : c == '|'; }	/* NUL and blanks, newline, ; & | < > ( ) */
 /* {a,b} and {1..5}: the word is written out into a page, one form behind the other, and read from there. */
 static char *forms; static const char *fback; static u8 mayform;	/* the page; where the text goes on; words may be written out here */
+static int skim_depth;
 static const char *skim(const char *s)	/* behind the next letter, or behind what belongs together: quotes, $(..), ${..} */
 {
 	int q = *s, d = 0; if (q == '\\') return s + 1 + !!s[1];
 	if (q == '\'' || q == '"' || q == '`') { for (s++; *s && *s != q; s++) if (*s == '\\' && q != '\'' && s[1]) s++; return s + !!*s; }
 	if (q != '$' || (s[1] != '(' && s[1] != '{')) return s + 1;
+	if (++skim_depth > 64) { skim_depth--; return s + 1; }
 	q = *++s; do if (*s == q) d++, s++; else if (*s == (q == '(' ? ')' : '}')) { s++; if (!--d) break; } else s = skim(s); while (*s);
-	return s;
+	skim_depth--; return s;
 }
 static const char *wordend(const char *s) { while (!isend(*s)) s = skim(s); return s; }
 static int wholenum(const char *s, const char **e, int *v) { int neg = *s == '-'; s += neg; if (*s < '0' || *s > '9') return 0; *v = num(s, e); if (neg) *v = -*v; return 1; }
@@ -292,8 +301,13 @@ static void __attribute__((noinline)) writeout(const char *e)	/* from p to e */
 			again = 1;
 			if (rg) {
 				if (rg == 2) n = b[1], to = b[4], step = 1, w = 0; else { wholenum(b + 1, &t, &n); w = (b[1] == '0' || (b[1] == '-' && b[2] == '0')) && t > b + 2 ? t - b - 1 : 0; wholenum(t + 2, &t, &to); step = 1; if (*t == '.') wholenum(t + 2, &t, &step); }
-				if (step < 0) step = -step; if (!step) step = 1;
-				for (;; n += n < to ? step : -step) { ALSO(s, b); if (rg == 2) put(n); else { char *a = ap; putn(n); while ((int)(ap - a) < w && ap < aend - 1) memmove(a + (n < 0) + 1, a + (n < 0), ap - a - (n < 0)), a[n < 0] = '0', ap++; } ALSO(z, e); put(' '); if (over || (n < to ? to - n : n - to) < step) break; }
+				if (step == (-2147483647 - 1) || !step) step = 1; else if (step < 0) step = -step;
+				for (int guard_ = 0; guard_ < 4096; guard_++) {
+					u32 dist = n < to ? (u32)to - (u32)n : (u32)n - (u32)to;
+					ALSO(s, b); if (rg == 2) put(n); else { char *a = ap; putn(n); while ((int)(ap - a) < w && ap < aend - 1) memmove(a + (n < 0) + 1, a + (n < 0), ap - a - (n < 0)), a[n < 0] = '0', ap++; } ALSO(z, e); put(' ');
+					if (over || dist < (u32)step) break;
+					n = n < to ? (int)((u32)n + (u32)step) : (int)((u32)n - (u32)step);
+				}
 			} else for (t = b + 1; t < z; t++) { const char *a = t; int d = 0; for (; d || (*t != ',' && t < z - 1); t = skim(t)) d += (*t == '{') - (*t == '}'); ALSO(s, b); ALSO(a, t); ALSO(z, e); put(' '); }
 		}
 		*ap = 0; in = out; if (over) break;
@@ -364,7 +378,7 @@ static int into(const char *f, int append, int to)
 {
 	int fd = sys(NR_open, f, 0101 | (append ? 02000 : 01000), 0644);
 	if (fd < 0) return fail(f, fd), -1;
-	sys(NR_dup2, fd, to); sys(NR_close, fd); return 0;
+	sys(NR_dup2, fd, to); if (fd != to) sys(NR_close, fd); return 0;
 }
 static int others(struct redir *c, int first)	/* 3>&1 comes before the usual ones, all else after them */
 {
@@ -379,7 +393,7 @@ static int others(struct redir *c, int first)	/* 3>&1 comes before the usual one
 static int apply(struct redir *c)		/* the redirections, in this process */
 {
 	int fd; if (c->n && others(c, 1)) return -1;
-	if (c->in) { if ((fd = sys(NR_open, c->in, 0, 0)) < 0) return fail(c->in, fd), -1; sys(NR_dup2, fd, 0); sys(NR_close, fd); }
+	if (c->in) { if ((fd = sys(NR_open, c->in, 0, 0)) < 0) return fail(c->in, fd), -1; if (fd != 0) sys(NR_dup2, fd, 0), sys(NR_close, fd); }
 	if (c->here) sys(NR_dup2, c->here, 0);
 	if (c->dup == 2) sys(NR_dup2, 1, 2);
 	if (c->out && into(c->out, c->append, 1)) return -1;
@@ -434,11 +448,14 @@ static int spawn(struct cmd *c, int in, int out, int bg, int last)
 		if (bg) { if (!mypg) sys(NR_setpgid, 0, 0); if (!in && interactive && !c->r.in) { int fd = sys(NR_open, "/dev/null", 0, 0); if (fd > 0) sys(NR_dup2, fd, 0), sys(NR_close, fd); } }
 		if (in != 0) sys(NR_dup2, in, 0), sys(NR_close, in);
 		if (out != 1) sys(NR_dup2, out, 1), sys(NR_close, out);
-		if (apply(&c->r)) sys(NR_exit, 1);
+		if (apply(&c->r)) { if (!last) sys(NR_exit, 1); status = 1; return -1; }
 		err = sys(NR_execve, path, c->argv, env_);
-		if (err == -8 && c->argc < c->max) {	/* a script without #! */
-			memmove(c->argv + 1, c->argv, 4 * (c->argc + 1)); c->argv[0] = "sh"; c->argv[1] = (char *)path;
-			err = sys(NR_execve, "/bin/sh", c->argv, env_);
+		if (err == -8 && c->argc < c->max) {	/* a script without #! (avoid mutating parent c->argv on vfork) */
+			char *av[NARG + 2]; int ai;
+			av[0] = "sh"; av[1] = (char *)path;
+			for (ai = 1; ai < c->argc; ai++) av[ai + 1] = c->argv[ai];
+			av[c->argc + 1] = NULL;
+			err = sys(NR_execve, "/bin/sh", av, env_);
 		}
 		if (last) fail(c->argv[0], err);
 		sys(NR_exit, 126);
@@ -559,7 +576,7 @@ static int redir(struct redir *c)
 		if (*p == '&') op = '&', p++; else if (op == '<' && *p == '>') op = 'w', p++; else if (op == '>' && *p == '>') op = 'a', p++; else if (op == '>' && *p == '|') p++;
 		if (!(w = word())) return -1; plain(w); if (skip || dry) return 1;
 		if (op == '&' && a < 0 && to == 1 && !(*w >= '0' && *w <= '9' && !w[1]) && strcmp(w, "-")) { c->out = w; c->append = 0; c->dup = 1; return 1; }	/* >&FILE */
-		if (c->n == 3 || (op == '&' && ((*w < '0' || *w > '9') && *w != '-'))) return -1;
+		if (c->n == 3 || (op == '&' && (!(*w >= '0' && *w <= '9' && !w[1]) && strcmp(w, "-")))) return -1;
 		c->to[c->n] = to; c->op[c->n] = op; c->more[c->n++] = w; return 1;
 	}
 	if (*p == '<' && p[1] == '<') { p += 2; return heredoc(c); }
@@ -841,11 +858,11 @@ static int __attribute__((noinline)) pipeline(int run)
 	for (;;) {
 		int piped, own_; char *cu, cc; const char *f, *top;
 		skip = !run; over = 0; was = status;
-		if ((i = simple(&c))) { done(&c.r); if (i == -2) return -1; blanks(); if (!*p && cnt) more = 1; return syntax(); }
+		if ((i = simple(&c))) { done(&c.r); if (in > 0) sys(NR_close, in); if (first > 0 && first != in) sys(NR_close, first); if (i == -2) return -1; blanks(); if (!*p && cnt) more = 1; return syntax(); }
 		cu = cut; cc = cutc; top = ctop; blanks();
 		piped = *p == '|' && p[1] != '|';
 		if (piped) p++, space();
-		if (run && (over || intr)) { if (over) bad("too long; one by one works: for f in ..; do ..; done"), status = 1, intr = 1; done(&c.r); over = 0; ap = mark; return -1; }
+		if (run && (over || intr)) { if (over) bad("too long; one by one works: for f in ..; do ..; done"), status = 1, intr = 1; done(&c.r); if (in > 0) sys(NR_close, in); if (first > 0 && first != in) sys(NR_close, first); over = 0; ap = mark; return -1; }
 		if (!run || STOP) goto next;
 		for (k = 0; k < c.argc && !cu && isassign(c.argv[k]); k++) ;
 		if (opt_x && !cu) { flush(); ofd = 2; pc('+'); for (i = 0; i < c.argc; i++) pc(' '), ps(c.argv[i]); pc('\n'); flush(); ofd = 1; }
@@ -1119,7 +1136,7 @@ static u32 tab(char *b, u32 n, u32 max, int again)
 	first = !k || strchr("|;&", b[k - 1]);
 	if (!first) {	/* the command in front of it */
 		u32 at = k, l, r; for (; at && !strchr("|;&", b[at - 1]); at--) ; while (b[at] == ' ') at++;
-		for (l = at; b[l] != ' '; l++) ;
+		for (l = at; b[l] && b[l] != ' '; l++) ;
 		first = l == k && (!strncmp(b + at, "sudo ", 5) || !strncmp(b + at, "man ", 4) || !strncmp(b + at, "which ", 6) || !strncmp(b + at, "watch ", 6) || !strncmp(b + at, "time ", 5) || !strncmp(b + at, "nohup ", 6));
 		dirs = !strncmp(b + at, "cd ", 3) || !strncmp(b + at, "rmdir ", 6);
 		if (!first && (b[s] == '$' || (!strchr(b + s, '/') && b[k] == ' ')) && (r = subtab(b, n, max, at, s, again))) return r;
@@ -1183,7 +1200,7 @@ static int __attribute__((noinline)) edit(const char *pr, char *b, u32 max)	/* l
 {
 	u32 n = 0, cur = 0, h = nhist, nk = 0, a; int c, last = 0; char kill[64];
 	cols = width(1); if (!cols) cols = 80;
-	{ const char *q; for (plen = 0, q = pr; *q; q++) if (*q == 27) while (*q != 'm') q++; else plen += (*q & 0xc0) != 0x80; }
+	{ const char *q; for (plen = 0, q = pr; *q; q++) if (*q == 27) { while (*q && *q != 'm') q++; if (!*q) break; } else plen += (*q & 0xc0) != 0x80; }
 	draw(pr, b, 0, 0);
 	for (;; last = c) {
 		if ((c = key()) < 0) return -1;

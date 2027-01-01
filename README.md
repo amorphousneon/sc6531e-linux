@@ -21,7 +21,7 @@
 - **Clean power control:** `shutdown -h now`, `shutdown -r now`, `poweroff`, `halt`, and `reboot` announce status on both TTYs, call `sync()`, and trigger the SC6531E watchdog reset.
 - **Dual independent shells:** `/dev/ttyLCD0` (keypad + LCD) and `/dev/ttySC0` (USB `1782:4d00` bulk console) run separate `/bin/sh` instances so they never clobber each other.
 - **Zero-Zadig Windows USB:** Built-in Microsoft OS 1.0 (WCID / `MSFT100` / `WINUSB`) descriptors auto-bind WinUSB on Windows 10/11.
-- **Native cross-platform GUI terminal (`tools/usb_term_rs/`):** Pure-Rust `eframe`/`egui` + `vte` + `nusb` + `serialport` client with truecolor, synchronized output (`\033[?2026h`), SGR mouse reporting, auto-reconnect, and non-blocking `TransferError::Fault` recovery.
+- **Native cross-platform terminal (`tools/usb_term_rs/`):** Pure-Rust `eframe`/`egui` + `vte` + `nusb` + `serialport` client with truecolor, synchronized output (`\033[?2026h`), O(1) ring-buffer scrollback, cached row rendering, SGR mouse reporting with drag coalescing, auto-reconnect, `TransferError::Fault` recovery, and a headless `--cli` mode (Unix/Linux).
 - **IRQ-friendly display driver:** Normal SPI1 LCD flushes run in a process-context workqueue under a mutex so USB interrupts are never starved.
 - **Lean userspace:** Static ARM926EJ-S `/bin/init`, `/bin/sh` (200+ built-in commands including `neofetch`, `edit`, `ls`, `cat`, `ps`, `dmesg`), and `/bin/desktop` packed inside `root.romfs`.
 
@@ -104,7 +104,8 @@ Copy `build/sc6531e-linux.bin` to `/fpbin/sc6531e-linux.bin` on your SD card and
 
 ```sh
 cargo build --release --manifest-path tools/usb_term_rs/Cargo.toml
-./tools/usb_term_rs/target/release/usb_term_rs --usb
+./tools/usb_term_rs/target/release/usb_term_rs --usb        # GUI mode
+./tools/usb_term_rs/target/release/usb_term_rs --cli --usb  # Headless CLI (Ctrl-] to quit)
 ```
 
 Or use the minimal Python script:

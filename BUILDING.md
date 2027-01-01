@@ -67,7 +67,7 @@ cargo build --release --manifest-path tools/usb_term_rs/Cargo.toml
 ./tools/usb_term_rs/target/release/usb_term_rs --usb
 ```
 
-Useful CLI flags: `--usb` (auto-attach `1782:4d00`), `--port <path>` (e.g. `COM4` or `/dev/ttyUSB0`), `--baud <rate>`. On Windows 10/11, the gadget exposes Microsoft OS 1.0 WCID (`WINUSB`) descriptors so no Zadig install is required.
+Useful CLI flags: `--cli` (headless terminal bridge without GUI; Unix/Linux, `Ctrl-]` to quit), `--usb` (auto-attach `1782:4d00`), `--port <path>` (e.g. `COM4` or `/dev/ttyUSB0`), `--baud <rate>`. On Windows 10/11, the gadget exposes Microsoft OS 1.0 WCID (`WINUSB`) descriptors so no Zadig install is required.
 
 **Minimal Python CLI (`tools/usb_term.py`):**
 

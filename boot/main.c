@@ -104,8 +104,10 @@ static void adi_write(uint32_t addr, uint32_t val)
 
 static void set_backlight(uint32_t pct)
 {
-	uint32_t val = (pct * 16u + 50u) / 100u;
-	uint32_t cur = 0, tmp;
+	uint32_t val, cur = 0, tmp;
+	if (pct > 100u)
+		pct = 100u;
+	val = (pct * 16u + 50u) / 100u;
 	if (!adi_read_checked(ADI_WHTLED_CTRL, &cur))
 		return;
 	tmp = cur & ~0x1fu;
@@ -190,7 +192,7 @@ static void lcd_init_boot(void)
 	volatile uint16_t *fb = (volatile uint16_t *)(uintptr_t)FB_ADDR;
 	uint32_t i, n;
 
-	if (w == 0 || h == 0 || w * h > (128u * 160u)) {
+	if (w < 2u || h == 0 || w * h > (128u * 160u)) {
 		w = 128u;
 		h = 160u;
 	}

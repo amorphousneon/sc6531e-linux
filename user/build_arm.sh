@@ -38,7 +38,7 @@ echo "=== Building /bin/desktop ==="
 link desktop desk/*.c
 
 # Hardlink all applet names from tools.c -> /bin/sh
-for a in $(grep -o 'A("[^"]*", [a-z0-9]*_main' tools.c | grep -v other_main | sed 's/A("\([^"]*\)".*/\1/'); do
+for a in $(grep -o 'A("[^"]*", [a-z0-9_]*_main' tools.c | grep -v other_main | sed 's/A("\([^"]*\)".*/\1/'); do
     [ "$a" = sh ] || ln -f "$R/bin/sh" "$R/bin/$a"
 done
 

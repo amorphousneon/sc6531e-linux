@@ -62,7 +62,12 @@ static char obuf_[192], *obuf = obuf_; static u32 on, osize = sizeof obuf_; stat
 void flush(void)
 {
 	u32 i = 0; long r = 0;
-	while (i < on && (r = sys(NR_write, ofd, obuf + i, on - i)) > 0) i += r;
+	while (i < on) {
+		r = sys(NR_write, ofd, obuf + i, on - i);
+		if (r > 0) i += (u32)r;
+		else if (r == -4) continue;
+		else break;
+	}
 	if (i < on && ofd == 1 && r != -32 && r != -4) oerr = r ? r : -28;
 	on = 0;
 }
@@ -76,9 +81,11 @@ void pf(const char *f, ...)
 	for (; *f; f++) {
 		int left = 0, w = 0, n; char pad = ' ';
 		if (*f != '%') { pc(*f); continue; }
-		if (*++f == '-') left = 1, f++;
+		if (!*++f) break;
+		if (*f == '-') left = 1, f++;
 		if (*f == '0') pad = '0', f++;
 		while (*f >= '0' && *f <= '9') w = w * 10 + *f++ - '0';
+		if (!*f) break;
 		if (*f == 's') s = va_arg(ap, char *);
 		else if (*f == 'c') b[0] = va_arg(ap, int), b[1] = 0, s = b;
 		else if (*f == '%') b[0] = '%', b[1] = 0, s = b;
@@ -250,15 +257,23 @@ int run(char *const *argv)
 char *readall(int fd, u32 *len, u32 *room)
 {
 	u32 size = 4096, n = 0; long r; struct stat64 st; char *b;
-	if (sys(197, fd, &st) >= 0 && ISREG(st.mode)) while (size < (u32)st.size + 1) size += 4096;	/* a known size is asked for at once */
+	if (sys(197, fd, &st) >= 0 && ISREG(st.mode) && st.size >= 0 && st.size < (s64)(64u * 1024u * 1024u)) {
+		u32 want = (u32)st.size + 1u;
+		while (size < want) size += 4096;	/* a known size is asked for at once */
+	}
 	b = (char *)sys(NR_mmap2, 0, size, 3, 0x22, -1, 0);
 	if (BADPTR(b)) return NULL;
-	while ((r = sys(NR_read, fd, b + n, size - 1 - n)) > 0)
-		if ((n += r) == size - 1) {
+	for (;;) {
+		r = sys(NR_read, fd, b + n, size - 1 - n);
+		if (r == -4) continue;
+		if (r < 0) { sys(NR_munmap, b, size); return NULL; }
+		if (r == 0) break;
+		if ((n += (u32)r) == size - 1) {
 			char *m = (char *)sys(NR_mmap2, 0, size * 2, 3, 0x22, -1, 0);
 			if (BADPTR(m)) { sys(NR_munmap, b, size); return NULL; }
 			memcpy(m, b, n); sys(NR_munmap, b, size); b = m; size *= 2;
 		}
+	}
 	b[n] = 0; *len = n; if (room) *room = size; return b;
 }
 /* ---- time ---- */
@@ -292,11 +307,15 @@ static const char *zoff(const char *p, int *o)	/* [+-]h[:m[:s]] */
 }
 static const char *edge(const char *p, int y, int west, u32 *t)	/* ,Mmonth.week.day[/time] in the year y */
 {
-	int m, w, d, at = 7200; u32 first, day;
+	int m, w, d, at = 7200; u32 first, day, nextm;
 	if (p[0] != ',' || p[1] != 'M') { *t = 0; return p; }
-	m = num(p + 2, &p); w = num(p + 1, &p); d = num(p + 1, &p); if (*p == '/') p = zoff(p + 1, &at);
-	first = days(y, m, 1); day = first + (d + 7 - (first + 4) % 7) % 7 + (w - 1) * 7;
-	while (day >= days(y + m / 12, m % 12 + 1, 1)) day -= 7;
+	m = num(p + 2, &p); if (*p != '.') { *t = 0; return p; }
+	w = num(p + 1, &p); if (*p != '.') { *t = 0; return p; }
+	d = num(p + 1, &p); if (*p == '/') p = zoff(p + 1, &at);
+	if (m < 1 || m > 12 || w < 1 || w > 5 || d < 0 || d > 6) { *t = 0; return p; }
+	first = days(y, m, 1); nextm = days(y + m / 12, m % 12 + 1, 1);
+	day = first + (d + 7 - (first + 4) % 7) % 7 + (w - 1) * 7;
+	while (day >= nextm) day -= 7;
 	*t = day * 86400 + at + west; return p;
 }
 void when(u32 t, const char *p, struct when *w)

@@ -10,15 +10,16 @@ _start:
 	@ Invalidate D-cache WITHOUT cleaning on entry: readbin already called
 	@ clean_dcache() + invalidate_icache() before jumping to 0x04000000, so
 	@ clean+invalidate here can only risk flushing stale lines over the Image.
-	mov	r0, #0
-	mcr	p15, 0, r0, c7, c6, #0		@ invalidate entire D-cache
-	mcr	p15, 0, r0, c7, c10, #4		@ drain write buffer
-	mcr	p15, 0, r0, c7, c5, #0		@ invalidate I-cache
+	@ Clear M/A/C/I bits in CP15 c1 before invalidating caches & TLB.
 	mrc	p15, 0, r0, c1, c0, #0
 	bic	r0, r0, #0x0007			@ clear M (MMU), A (align fault), and C (D-cache)
 	bic	r0, r0, #0x1000			@ clear I (I-cache)
 	mcr	p15, 0, r0, c1, c0, #0
-	mcr	p15, 0, r0, c8, c7, #0		@ invalidate unified TLB
+	mov	r0, #0
+	mcr	p15, 0, r0, c7, c6, #0		@ invalidate entire D-cache
+	mcr	p15, 0, r0, c7, c10, #4		@ drain write buffer
+	mcr	p15, 0, r0, c7, c5, #0		@ invalidate I-cache
+	mcr	p15, 0, r0, c8, c7, #0		@ invalidate unified TLB (Rd SBZ)
 
 	@ Temporary stack in SC6531E internal SRAM (0x40008FF0)
 	ldr	sp, =SRAM_STACK
@@ -43,14 +44,14 @@ _start:
 	msr	cpsr_c, #0xd3
 3:	mrc	p15, 0, apsr_nzcv, c7, c14, #3	@ test, clean and invalidate D-cache
 	bne	3b
-	mov	r0, #0
-	mcr	p15, 0, r0, c7, c10, #4		@ drain write buffer
-	mcr	p15, 0, r0, c7, c5, #0		@ invalidate I-cache
 	mrc	p15, 0, r0, c1, c0, #0
 	bic	r0, r0, #0x0007			@ clear M (MMU), A (align fault), and C (D-cache)
 	bic	r0, r0, #0x1000			@ clear I (I-cache)
 	mcr	p15, 0, r0, c1, c0, #0
-	mcr	p15, 0, r0, c8, c7, #0		@ invalidate unified TLB
+	mov	r0, #0
+	mcr	p15, 0, r0, c7, c10, #4		@ drain write buffer
+	mcr	p15, 0, r0, c7, c5, #0		@ invalidate I-cache
+	mcr	p15, 0, r0, c8, c7, #0		@ invalidate unified TLB (Rd SBZ)
 
 	bl	boot_get_dtb
 	mov	r2, r0				@ r2 = 0x04366000 (DTB)

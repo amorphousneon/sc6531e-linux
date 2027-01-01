@@ -99,7 +99,7 @@ static void facts(void)
 	static u32 idle0, all0; static u8 turn; static const char day[] = "SunMonTueWedThuFriSat", mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec"; char b[1024], rule[80]; long n; struct facts o = f; struct ts t; struct when w;
 	sys(NR_clock_gettime, 0, &t); when((u32)t.s, tzrule(rule), &w); fmt(f.clock, "%02d:%02d", w.h, w.mi); { char a[4], c[4]; memcpy(a, day + 3 * w.wd, 3); memcpy(c, mon + 3 * ((w.mo + 11) % 12), 3); a[3] = c[3] = 0; fmt(f.date, "%s %d %s", a, w.d, c); }
 	if ((n = load("/proc/meminfo", b, sizeof b - 1)) > 0) { b[n] = 0; f.total = field(b, "MemTotal:"); f.mem = f.total - field(b, "MemFree:"); } sys(NR_clock_gettime, 1, &t); f.up = t.s;
-	if ((n = load("/proc/stat", b, sizeof b - 1)) > 0) { u32 v[8] = { 0 }, s = 0, i; const char *p = b + 4; b[n] = 0; for (i = 0; i < 8; i++) { while (*p == ' ') p++; v[i] = num(p, &p); s += v[i]; } i = v[3] + v[4]; if (all0 && s > all0) f.cpu = 100 - (i - idle0) * 100 / (s - all0); if (f.cpu > 100 || f.cpu < 0) f.cpu = 0; idle0 = i; all0 = s; }
+	if ((n = load("/proc/stat", b, sizeof b - 1)) >= 4) { u32 v[8] = { 0 }, s = 0, i; const char *p = b + 4; b[n] = 0; for (i = 0; i < 8; i++) { while (*p == ' ') p++; v[i] = num(p, &p); s += v[i]; } i = v[3] + v[4]; if (all0 && s > all0) f.cpu = 100 - (i - idle0) * 100 / (s - all0); if (f.cpu > 100 || f.cpu < 0) f.cpu = 0; idle0 = i; all0 = s; }
 	if (!(turn & 1)) f.temp = (centi() + 50) / 100; if (!(turn++ & 3)) { char *p; b[0] = 0; n = pico("net", b, 512); f.wifi = 0; f.net[0] = f.ip[0] = 0; if (n > 0) { if ((p = strstr(b, "Wi-Fi: "))) copy(f.net, p + 7, sizeof f.net); if ((p = strstr(b, "address: "))) copy(f.ip, p + 9, sizeof f.ip); if (strstr(b, ", connected")) { p = strstr(b, "signal: -"); n = p ? num(p + 9, NULL) : 60; f.wifi = n < 62 ? 3 : n < 75 ? 2 : 1; } } else copy(f.net, "no radio", 20); }
 	if (memcmp(&o.temp, &f.temp, sizeof o)) { o.up = f.up; o.cpu = f.cpu; if (memcmp(&o, &f, sizeof o)) bar(); }
 }
@@ -160,7 +160,7 @@ out:	if (n > nin) n = nin; memmove(in, in + n, nin - n); nin -= n; return 1;
 static void leave(int sig) { if (raw_) { restore(); sys(NR_ioctl, 0, 0x5402, &was); raw_ = 0; } if (sig) sys(NR_exit, 128 + sig); }
 int put_file(const char *p, const char *b, u32 n) { int fd = sys(NR_open, p, 01101, 0644); long r; if (fd < 0) return fd; r = sys(NR_write, fd, b, n); sys(NR_close, fd); return r == (long)n ? 0 : -1; }	/* a small file, without a word on the screen when it fails */
 static char *mine(char *p) { const char *h = env("HOME"); fmt(p, "%s/.desktop", h && strlen(h) < 80 ? h : "/root"); return p; }	/* what each person has chosen: dark or light, the wallpaper */
-static void settings(void) { char b[16], p[96]; long n = load(mine(p), b, 15); if (n < 2) return; if (b[0] == '1') theme = 1; if (b[1] >= '0' && b[1] <= '2') wallpaper = b[1] - '0'; if (b[2] >= '0' && b[2] <= '2') blocks = b[2] - '0', mac = blocks == 1; }
+static void settings(void) { char b[16], p[96]; long n = load(mine(p), b, 15); if (n < 2) return; if (b[0] == '1') theme = 1; if (b[1] >= '0' && b[1] <= '2') wallpaper = b[1] - '0'; if (n >= 3 && b[2] >= '0' && b[2] <= '2') blocks = b[2] - '0', mac = blocks == 1; }
 void keep_settings(void) { char b[8], p[96]; fmt(b, "%d%d%d\n", theme, wallpaper, blocks); put_file(mine(p), b, 4); }
 int desktop_main(int c, char **v)
 {

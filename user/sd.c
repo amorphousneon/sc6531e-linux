@@ -186,7 +186,7 @@ static void fmt_83(const u8 *e, char *out)
 	int i, k = 0;
 	for (i = 0; i < 8; i++) {
 		if (e[i] != ' ')
-			out[k++] = (char)(e[i] == 0x05 ? 0xe5 : e[i]);
+			out[k++] = (char)((i == 0 && e[i] == 0x05) ? 0xe5 : e[i]);
 	}
 	while (k > 0 && out[k - 1] == ' ')
 		k--;
@@ -390,15 +390,29 @@ static int resolve_path(struct fat32 *f, const char *path, struct dent *out, int
 	return 0;
 }
 
+static void print_sanitized(const char *s)
+{
+	for (; *s; s++) {
+		u8 c = (u8)*s;
+		pc((c < 32 || c == 127) ? '?' : (char)c);
+	}
+}
+
 static int ls_cb(const struct dent *d, void *arg)
 {
 	int *cnt = arg;
 	if (d->name[0] == '.' && (!d->name[1] || (d->name[1] == '.' && !d->name[2])))
 		return 0;
-	if (d->attr & 0x10)
-		pf("%s/\n", d->name);
-	else
-		pf("%-18s %u\n", d->name, d->size);
+	if (d->attr & 0x10) {
+		print_sanitized(d->name);
+		ps("/\n");
+	} else {
+		u32 len = strlen(d->name);
+		print_sanitized(d->name);
+		while (len++ < 18)
+			pc(' ');
+		pf(" %u\n", d->size);
+	}
 	(*cnt)++;
 	return 0;
 }
@@ -534,9 +548,17 @@ int sd_main(int c, char **v)
 			sys(NR_close, f.fd);
 			return sd_usage();
 		}
-		if (!strncmp(v[3], "/dev/sd", 7)) {
-			sys(NR_close, f.fd);
-			return bad("SD card is read-only");
+		{
+			char norm[64]; u32 ni = 0, pi = 0;
+			while (v[3][pi] && ni < sizeof(norm) - 1) {
+				if (v[3][pi] == '/' && ni && norm[ni - 1] == '/') { pi++; continue; }
+				norm[ni++] = v[3][pi++];
+			}
+			norm[ni] = 0;
+			if (!strncmp(norm, "/dev/sd", 7)) {
+				sys(NR_close, f.fd);
+				return bad("SD card is read-only");
+			}
 		}
 		r = resolve_path(&f, v[2], &d, &is_root);
 		if (r < 0) {
