@@ -46,11 +46,22 @@ int scp_main(int c, char **v)
 		l[k] = 0;
 		if (l[0] == 'T') { sys(NR_write, 1, "", 1); continue; }
 		if (l[0] != 'C' || !(p = strchr(l, ' ')) || !(q = strchr(p + 1, ' '))) { ps("\1scp: only files\n"); return 1; }
+		if (!q[1] || strchr(q + 1, '/') || !strcmp(q + 1, ".") || !strcmp(q + 1, "..")) { ps("\1scp: invalid file name\n"); return 1; }
 		n = num(p + 1, NULL); r = sys(NR_stat64, v[i], &st); k = strlen(v[i]); if (k + strlen(q) > 250) return 1;
 		memcpy(path, v[i], k + 1); if (r >= 0 && ISDIR(st.mode)) { path[k] = '/'; memcpy(path + k + 1, q + 1, strlen(q)); }
 		if ((fd = sys(NR_open, path, 01101, 0644)) < 0) { pf("\1scp: %s cannot be written; use /root or /tmp\n", path); flush(); ret = 1; continue; }
 		sys(NR_write, 1, "", 1);
-		for (left = n, r = 0; left; left -= k) { if ((k = sys(NR_read, 0, buf, left > BUF ? BUF : left)) <= 0) return 1; if (r >= 0) r = sys(NR_write, fd, buf, k); }
+		for (left = n, r = 0; left; left -= k) {
+			if ((k = sys(NR_read, 0, buf, left > BUF ? BUF : left)) <= 0) return 1;
+			if (r >= 0) {
+				int off = 0;
+				while (off < k) {
+					long w = sys(NR_write, fd, buf + off, k - off);
+					if (w <= 0) { if (w == -4) continue; r = w < 0 ? w : -28; break; }
+					off += (int)w;
+				}
+			}
+		}
 		sys(NR_close, fd); ack();
 		if (r < 0) { pf("\1scp: %s: no space left\n", path); flush(); ret = 1; } else sys(NR_write, 1, "", 1);
 	}
@@ -67,12 +78,17 @@ int scp_main(int c, char **v)
 /* All pins as they are (stubbed on SC6531E). */
 u32 levels(void)
 {
+#ifdef RP2350
 	u32 p, m = 0, s; for (p = 0; p < 29; p++) if ((p < 23 || p > 25) && (R32(PADS_BANK0 + 4 + p * 4) & 0x4c) == 0x44 && !(R32(SIO + 0x30) >> p & 1)) m |= 1u << p, R32(PADS_BANK0 + CLRB + 4 + p * 4) = 0x40;
 	if (m) { s = R32(0x400b0028); while (R32(0x400b0028) - s < 10) ; for (p = 0; p < 29; p++) if (m >> p & 1) R32(PADS_BANK0 + SETB + 4 + p * 4) = 0x40; s = R32(0x400b0028); while (R32(0x400b0028) - s < 2) ; }
 	return R32(SIO + 4);
+#else
+	return 0;
+#endif
 }
 int gpio_main(int c, char **v)
 {
+#ifdef RP2350
 	static const char f[] = "hstx\0 spi\0  uart\0 i2c\0  pwm\0  sio\0  pio0\0 pio1\0 pio2\0 clk\0  usb\0  uart2";
 	u32 p, i;
 	if (c < 2) {
@@ -101,9 +117,14 @@ int gpio_main(int c, char **v)
 	}
 	pf("%u\n", levels() >> p & 1);
 	return 0;
+#else
+	(void)c; (void)v;
+	return bad("not supported on SC6531E");
+#endif
 }
 u32 adc(u32 ch)
 {
+#ifdef RP2350
 	u32 i, n = 1000000, s = 0;
 	R32(RESETS + CLRB) = 1;			/* release ADC from reset */
 	while (!(R32(RESETS + 8) & 1) && n--) ;
@@ -115,26 +136,44 @@ u32 adc(u32 ch)
 		s += R32(ADC + 4) & 4095;
 	}
 	return s / 16;
+#else
+	(void)ch;
+	return 0;
+#endif
 }
 int centi(void)	/* chip temperature in 1/100 C */
 {
+#ifdef RP2350
 	/* T = 27 - (V - 0.706) / 0.001721, V = raw * 3.3 / 4096 */
 	u32 ch = SENSOR;
 	adc(ch);		/* first burst settles the sensor */
 	return 2700 - ((int)(adc(ch) * 805664 / 1000) - 706000) * 100 / 1721;
+#else
+	return 0;
+#endif
 }
 int temp_main(int c, char **v)
 {
+#ifdef RP2350
 	int t = centi();
 	pf("%s%d.%d%s\n", t < 0 ? "-" : "", (t < 0 ? -t : t) / 100, (t < 0 ? -t : t) / 10 % 10, c > 1 && !strcmp(v[1], "-n") ? "" : " C");
 	return 0;
+#else
+	(void)c; (void)v;
+	return bad("not supported on SC6531E");
+#endif
 }
 int adc_main(int c, char **v)
 {
+#ifdef RP2350
 	u32 ch = c > 1 ? num(v[1], NULL) : 99, r;
 	if (ch > 2) return usage();
 	R32(PADS_BANK0 + 4 + (26 + ch) * 4) = 0x80;	/* output off, input off, no pulls */
 	r = adc(ch); pf("%u  %u mV\n", r, r * 3300 / 4096); return 0;
+#else
+	(void)c; (void)v;
+	return bad("not supported on SC6531E");
+#endif
 }
 static volatile u32 touched;
 static void denied(int sig)	/* the memory protection, or no device, stopped peek or poke; without this it would be a crash */
@@ -242,7 +281,7 @@ GROUP("Text")
 A("cat", cat_main, "[-nbsAE] [FILE..]|prints files") A("less", less_main, "[FILE..]|shows a file page by page; h in it for the keys") A("more", less_main, "[FILE..]|the same as less")
 A("nano", edit_main, "[+LINE] [FILE]|text editor; the keys are at the bottom of its screen") A("vi", edit_main, "[+LINE] [FILE]|text editor, the usual vi keys") A("edit", edit_main, "\\001[+LINE] [FILE]|text editor, the same as nano") A("vim", edit_main, "\\001[+LINE] [FILE]|the same as vi")
 A("grep", grep_main, "[-ivnclqwxohHrEF] [-A N] PATTERN [FILE..]|finds lines") A("egrep", grep_main, "\\001PATTERN [FILE..]|grep -E") A("fgrep", grep_main, "\\001TEXT [FILE..]|grep -F")
-A("awk", other_main, "[-F SEPARATOR] [-v NAME=VALUE] PROGRAM | -f FILE [FILE..]|works on lines and their fields") A("sed", sed_main, "[-nEi] SCRIPT [FILE..]|edits a stream: s d p q =, with addresses") A("head", head_main, "[-n N] [-c N] [FILE..]|the first lines") A("tail", tail_main, "[-n N] [-c N] [-f] [FILE..]|the last lines; -f follows")
+A("sed", sed_main, "[-nEi] SCRIPT [FILE..]|edits a stream: s d p q =, with addresses") A("head", head_main, "[-n N] [-c N] [FILE..]|the first lines") A("tail", tail_main, "[-n N] [-c N] [-f] [FILE..]|the last lines; -f follows")
 A("wc", wc_main, "[-lwc] [FILE..]|counts lines, words, bytes") A("sort", sort_main, "[-nrufh] [-k N] [-t C] [FILE..]|sorts lines") A("uniq", uniq_main, "[-cdui] [FILE]|leaves out repeated lines")
 A("cut", cut_main, "-d C -f LIST | -c LIST [FILE..]|columns of a text") A("tr", tr_main, "[-dsc] SET [SET]|changes characters") A("tee", tee_main, "[-a] FILE..|copies the input to files and on")
 A("xargs", xargs_main, "[-n N] [-I {}] [-0] CMD..|runs a command on the words of the input") A("echo", echo_main, "[-ne] TEXT|prints text") A("printf", printf_main, "FORMAT [ARG..]|prints with a format") A("seq", seq_main, "[FROM [STEP]] TO|counts") A("yes", yes_main, "[TEXT]|repeats a text for ever")
@@ -273,6 +312,5 @@ A("uart", uart_main, "BAUD [PIN]|serial port")
 A("led", led_main, "on | off | toggle|the LED on the board") A("button", button_main, "[wait]|the BOOTSEL button") A("temp", temp_main, "[-n]|chip temperature; -n: only the number") A("peek", peek_main, "ADDR [COUNT]|reads registers") A("poke", poke_main, "ADDR VALUE|writes a register")
 A("img", img_main, "FILE.pgm FILTER..|image processing; run it alone for the filters") A("digit", digit_main, "FILE.pgm|recognizes a handwritten digit") A("selftest", selftest_main, "|checks the board: flash, RAM, clock, radio")
 A("plot", plot_main, "[-h ROWS] [-t TITLE] [FILE]|draws the numbers it reads, while they come") A("bench", bench_main, "|how fast the board is, in numbers") A("rx", rx_main, "\\001FILE SIZE|receives a file over USB, used by send.py") A("crash", crash_main, "\\001[stack | jump | write | kernel]|breaks on purpose")
-GROUP("Programs")	/* in a binary of their own, ../cc */
-A("cc", other_main, "[-r] [-o NAME] FILE.c.. [ARGS]|C compiler; -r also runs the program") A("gcc", gcc_main, "\\001[-o NAME] FILE.c|cc under the name that others know") A("sc6531elyne", other_main, "[-o NAME] [FILE.lyne] [ARGS]|runs a sc6531e program, or makes a command of it; without a file you type at it") A("view", other_main, "[-w COLUMNS] [-t LINES] [FILE | -]|shows a picture in the terminal: PNG, JPEG, PGM, PPM")
+/* Programs binary (cc/sc6531elyne/view/awk) not built on SC6531E. */
 __asm__(".pushsection .rodata.applets,\"a\"\n.word 0, 0\n.popsection\n");

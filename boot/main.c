@@ -73,14 +73,22 @@ static uint32_t timer_ms(void)
 	return a;
 }
 
-static uint32_t adi_read(uint32_t addr)
+static int adi_read_checked(uint32_t addr, uint32_t *out)
 {
 	uint32_t a, n = 200000u;
+	while (!(MEM4(ADI_FIFO_STS) & (1u << 21)) && --n)
+		;
+	if (!n)
+		return 0;
 	MEM4(ADI_RD_CMD) = addr & 0xfffu;
+	n = 200000u;
 	do {
 		a = MEM4(ADI_RD_DATA);
 	} while ((a >> 31) && --n);
-	return a & 0xffffu;
+	if (!n)
+		return 0;
+	*out = a & 0xffffu;
+	return 1;
 }
 
 static void adi_write(uint32_t addr, uint32_t val)
@@ -97,7 +105,10 @@ static void adi_write(uint32_t addr, uint32_t val)
 static void set_backlight(uint32_t pct)
 {
 	uint32_t val = (pct * 16u + 50u) / 100u;
-	uint32_t tmp = adi_read(ADI_WHTLED_CTRL) & ~0x1fu;
+	uint32_t cur = 0, tmp;
+	if (!adi_read_checked(ADI_WHTLED_CTRL, &cur))
+		return;
+	tmp = cur & ~0x1fu;
 	if (!val)
 		tmp |= 1u;
 	else
@@ -372,13 +383,14 @@ static int kpd_check_keymap(const uint16_t *s, uint32_t *out_nrow, uint32_t *out
 
 static uint32_t kpd_lzma_decode(const uint8_t *src, uint32_t src_sz, uint8_t *dst, uint32_t dst_sz)
 {
-	uint32_t guard, err, t0;
+	volatile uint32_t guard;
+	uint32_t err, t0;
 	if (!src_sz || !dst_sz || dst_sz > LZMA_TMP_MAX)
 		return 0xffu;
 	MEM4(0x20501080u) = 0x10000u;		/* LZMA enable */
 	MEM4(0x20501040u) = 0x2000u;		/* reset assert */
 	for (guard = 0; guard < 1000u; guard++)
-		;
+		__asm__ volatile("" ::: "memory");
 	MEM4(0x20502040u) = 0x2000u;		/* reset release */
 	MEM4(0x8d200088u) |= 3u;		/* 208 MHz */
 
@@ -395,6 +407,7 @@ static uint32_t kpd_lzma_decode(const uint8_t *src, uint32_t src_sz, uint8_t *ds
 		if (err & (1u << 24))
 			break;
 		if ((uint32_t)(timer_ms() - t0) >= 500u) {
+			MEM4(0x20501040u) = 0x2000u;	/* assert reset on timeout */
 			MEM4(0x20502080u) = 0x10000u;	/* LZMA disable */
 			return 0xfeu;			/* timeout */
 		}
@@ -474,7 +487,7 @@ static int kpd_extract_from_flash(uint32_t *out_err)
 
 	lcd_puts("KPD 1:HDR", 0xffe0u);
 	lcd_flush();
-	for (off = 0u; off < 0x001ffff0u; off += 4u) {
+	for (off = 0u; off + 108u <= 0x00200000u; off += 4u) {
 		uint32_t w0 = kpd_rd32(off);
 		/* Match syscomm.c: stop at start of compressed DRPS/CAPN region */
 		if (w0 == 0x53505244u && kpd_rd32(off + 16u) == 0x4e504143u)
@@ -502,7 +515,7 @@ static int kpd_extract_from_flash(uint32_t *out_err)
 		if (kpd_rd32(trap_off) == 0x53505244u &&
 		    kpd_rd32(trap_off + 12u) == 1u) {
 			uint32_t coff = kpd_rd32(trap_off + 8u);
-			if (coff < 0x00200000u && coff < 0x003fffe0u - trap_off) {
+			if ((coff & 3u) == 0u && coff < 0x00200000u && coff < 0x003fffe0u - trap_off) {
 				uint32_t caddr = trap_off + coff;
 				if (kpd_rd32(caddr) == 0x424c4f43u &&
 				    kpd_rd32(caddr + 4u) == 0x494d4147u) {
@@ -510,7 +523,7 @@ static int kpd_extract_from_flash(uint32_t *out_err)
 					uint32_t s_sz = kpd_rd32(caddr + 12u);
 					uint32_t d_sz = kpd_rd32(caddr + 16u);
 					uint8_t *dst = (uint8_t *)(uintptr_t)LZMA_TMP_BUF;
-					if (s_sz > 0u &&
+					if ((s_off & 3u) == 0u && s_sz > 0u &&
 					    s_off <= 0x00400000u - trap_off &&
 					    s_sz <= 0x00400000u - (trap_off + s_off) &&
 					    d_sz > 140u && d_sz <= LZMA_TMP_MAX) {
@@ -566,7 +579,11 @@ uint32_t boot_main(void)
 	/* Soft-disconnect USB D+ pull-up while copying + booting Linux. */
 	MEM4(AHB_USB_PWR) = 1u << 4;
 	MEM4(GR_USB_CTRL) |= 1u << 5;
-	adi_write(ADI_LDO_USB, adi_read(ADI_LDO_USB) | 1u);
+	{
+		uint32_t ldo = 0;
+		if (adi_read_checked(ADI_LDO_USB, &ldo))
+			adi_write(ADI_LDO_USB, ldo | 1u);
+	}
 
 	/* Copy highest->lowest so Image @ 0x04008000 is copied last (overlap-safe). */
 	copy_rev_or_fwd((uint8_t *)(uintptr_t)ROMFS_DST, __payload_dtb_end, rlen);

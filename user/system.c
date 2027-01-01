@@ -96,7 +96,7 @@ int top_main(int c, char **v)
 		flush(); (void)running;
 		memcpy(t.old, t.a, sizeof t.a); t.nold = t.n;
 		if (!left) break;
-		if (tty) { if (sys(NR_poll, &p, 1, wait) > 0) { if (sys(NR_read, 0, &k, 1) != 1 || k == 'q' || k == 3) break; if (strchr("PMT", k & ~32)) by = k & ~32; if (k == 'k') { char b[8]; long r; sys(NR_ioctl, 0, 0x5402, &was); ps("\033[5;1H\033[KNumber of the program to end: "); flush(); r = sys(NR_read, 0, b, 7); if (r > 1) b[r] = 0, sys(NR_kill, num(b, NULL), 15); sys(NR_ioctl, 0, 0x5402, &raw); } } } else nap(wait);
+		if (tty) { if (sys(NR_poll, &p, 1, wait) > 0) { if (sys(NR_read, 0, &k, 1) != 1 || k == 'q' || k == 3) break; if (strchr("PMT", k & ~32)) by = k & ~32; if (k == 'k') { char b[8]; long r; int kp; sys(NR_ioctl, 0, 0x5402, &was); ps("\033[5;1H\033[KNumber of the program to end: "); flush(); r = sys(NR_read, 0, b, 7); if (r > 1) { b[r] = 0; kp = (int)num(b, NULL); if (kp > 0) sys(NR_kill, kp, 15); } sys(NR_ioctl, 0, 0x5402, &raw); } } } else nap(wait);
 	}
 	if (tty) { ps("\033[H\033[2J\033[?1049l"); flush(); sys(NR_ioctl, 0, 0x5402, &was); }
 	return 0;

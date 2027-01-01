@@ -233,13 +233,15 @@ static int tlv(struct der *d, int tag, struct der *in)	/* takes the next element
 struct cert { struct der tbs, issuer, subject, sig, names; struct key key; u8 sigtype, hash, ca, server; u32 from, to; };	/* sigtype: 1 RSA, 2 ECDSA */
 static u32 when_(struct der *d)	/* UTCTime or GeneralizedTime */
 {
-	struct der v; int t = tlv(d, 0, &v), y, i, x[6] = { 0 }; const u8 *p = v.p; u32 n;
+	struct der v; int t = tlv(d, 0, &v), y, i, x[6] = { 0 }; const u8 *p = v.p; u32 n, k;
 	if (t != 0x17 && t != 0x18) return 0;
 	n = v.e - v.p; if (n != (t == 0x17 ? 13u : 15u)) return 0;
+	if (p[n - 1] != 'Z') return 0;
+	for (k = 0; k < n - 1; k++) if (p[k] < '0' || p[k] > '9') return 0;
 	if (t == 0x17) y = (p[0] - '0') * 10 + p[1] - '0', y += y < 50 ? 2000 : 1900, p += 2; else y = (p[0] - '0') * 1000 + (p[1] - '0') * 100 + (p[2] - '0') * 10 + p[3] - '0', p += 4;
 	for (i = 1; i < 6; i++, p += 2) x[i] = (p[0] - '0') * 10 + p[1] - '0';
 	if (y > 2105) return ~0u;
-	if (y < 1970 || x[1] < 1 || x[1] > 12) return 1;
+	if (y < 1970 || x[1] < 1 || x[1] > 12 || x[2] < 1 || x[2] > 31 || x[3] > 23 || x[4] > 59 || x[5] > 59) return 0;
 	return days(y, x[1], x[2]) * 86400 + x[3] * 3600 + x[4] * 60 + x[5];
 }
 static int same(struct der *a, const char *s, u32 n) { return (u32)(a->e - a->p) == n && !memcmp(a->p, s, n); }
@@ -391,7 +393,7 @@ static int handshake(const char *host, int check)
 	u8 *b = T->hs, *p, *l, *e, sk[32], pk[32], h[32], early[32], master[32], z[32] = { 0 }, rnd[36]; char hx[72]; u32 n, i, k = strlen(host); struct key key = { 0 }; struct hash empty; const char *w = NULL;
 	if (pico("newkey", hx, 65) < 64) return T->why = "no random numbers", -1;	/* from the hardware */
 	for (i = 0; i < 32; i++) sk[i] = (hx[2 * i] - (hx[2 * i] > '9' ? 87 : 48)) << 4 | (hx[2 * i + 1] - (hx[2 * i + 1] > '9' ? 87 : 48));
-	{ int fd = sys(NR_open, "/dev/urandom", 0, 0); sys(NR_read, fd, rnd, 32); sys(NR_close, fd); }
+	{ int fd = sys(NR_open, "/dev/urandom", 0, 0); long rd = fd >= 0 ? sys(NR_read, fd, rnd, 32) : -1; if (fd >= 0) sys(NR_close, fd); if (rd != 32) return T->why = "no random numbers", -1; }
 	for (i = 0; i < 32; i++) sk[i] ^= rnd[i];
 	hmac(rnd, sk, "client random", 13); crypto_x25519_public_key(pk, sk);
 	p = b + 4; *p++ = 3; *p++ = 3; memcpy(p, rnd, 32); p += 32; *p++ = 32; hmac(p, sk, "session", 7); p += 32;
@@ -408,7 +410,7 @@ static int handshake(const char *host, int check)
 	e = b + n; if (b[0] != 2 || n < 44) return T->why = "this is not TLS 1.3", -1;
 	hash_of(h, 32, (const u8 *)"HelloRetryRequest", 17); if (!memcmp(b + 6, h, 32)) return T->why = "the server has no X25519", -1;
 	p = b + 38; p += 1 + *p; if (e - p < 5 || p[0] != 0x13 || (p[1] != 1 && p[1] != 3)) return T->why = "the server has no TLS 1.3", -1;
-	T->aes = p[1] == 1; p += 5; for (i = 0, l = NULL; e - p >= 4; p += 4 + n) { n = p[2] << 8 | p[3]; if ((u32)(e - p - 4) < n) break; if (p[1] == 43 && n == 2 && p[4] == 3 && p[5] == 4) i = 1; if (p[1] == 51 && n == 36 && p[5] == 0x1d) l = p + 8; }
+	T->aes = p[1] == 1; p += 5; for (i = 0, l = NULL; e - p >= 4; p += 4 + n) { n = p[2] << 8 | p[3]; if ((u32)(e - p - 4) < n) break; if (!p[0] && p[1] == 43 && n == 2 && p[4] == 3 && p[5] == 4) i = 1; if (!p[0] && p[1] == 51 && n == 36 && !p[4] && p[5] == 0x1d) l = p + 8; }
 	if (!i || !l) return T->why = "the server has no TLS 1.3", -1;
 	hadd(&T->log, b, T->used); crypto_x25519(h, sk, l); if (!memcmp(h, z, 32)) return -1;
 	hmac(early, z, z, 32); hinit(&empty); hend(&empty, rnd); expand(early, 32, early, "derived", rnd, 32); hmac(early, early, h, 32);
@@ -428,7 +430,7 @@ static int handshake(const char *host, int check)
 			memmove(T->num[4], key.d, key.n); key.d = (u8 *)T->num[4]; T->bad = 1;
 		}
 		if (b[0] == 15) {
-			u8 m[130]; int a = n > 8 ? b[4] << 8 | b[5] : 0, ok = 0; u32 ns = b[6] << 8 | b[7]; if (T->bad != 1 || ns != n - 8) return -1;
+			u8 m[130]; int a, ok = 0; u32 ns; if (n < 8) return -1; a = n > 8 ? b[4] << 8 | b[5] : 0; ns = b[6] << 8 | b[7]; if (T->bad != 1 || ns != n - 8) return -1;
 			memset(m, 32, 64); memcpy(m + 64, "TLS 1.3, server CertificateVerify", 34); memcpy(m + 98, th, 32); i = a == 0x403 || a == 0x804 ? 32 : a == 0x805 || a == 0x503 ? 48 : a == 0x806 ? 64 : 0;
 			if (i) { hash_of(m, i, m, 130); ok = (a == 0x403 && key.type == 2) || (a == 0x503 && key.type == 3) ? ecdsa(&key, m, i, b + 8, ns) : a >> 8 == 8 && key.type == 1 ? rsa_pss(&key, m, i, b + 8, ns) : 0; }
 			if (!ok) return T->why = "the server did not prove its identity", -1;

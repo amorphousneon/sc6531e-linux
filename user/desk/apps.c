@@ -135,7 +135,17 @@ static void save(struct win *w)
 	struct edit *e = E(w); char t[200]; int fd; u32 k = 0; long r = 0; if (!e->path[0] || !strncmp(e->path, "/usr/", 5)) { const char *q = e->path[0] ? last_(e->path) : ""; e->asking = 1; if (strlen(q) < 50) fmt(e->ask, "/root/%s", q); return; } if (e->n && e->b[e->n - 1] != '\n' && grow(e, 1)) e->b[e->n++] = '\n'; fmt(t, "%s~", e->path); { struct stat64 st; u32 mode = sys(NR_stat64, e->path, &st) >= 0 ? st.mode & 0777 : 0644; fd = sys(NR_open, t, 1 | 0100 | 01000, mode); }	/* written beside it first: an interrupted save loses nothing */
 	if (fd < 0) { say("This place cannot be written."); return; } while (k < e->n && (r = sys(NR_write, fd, e->b + k, e->n - k)) > 0) k += r; sys(NR_close, fd); if (k < e->n || sys(NR_rename, t, e->path) < 0) { sys(NR_unlink, t); say("Not saved: the disk is full or cannot be written."); return; } w->busy = 0; e->err = 0; say("Saved.");
 }
-static int how(char *c, const char *p) { if (strlen(p) > 48) { say("The path is too long to run it from here."); return 0; } fmt(c, ends(p, ".sh") ? "sh %s" : ends(p, ".c") ? "cc %s -o /tmp/run && /tmp/run" : "sc6531elyne %s", p); return 1; }
+static int how(char *c, const char *p)
+{
+	u32 k = 0, i;
+	if (!ends(p, ".sh")) { say("Only shell (.sh) scripts run here on SC6531E."); return 0; }
+	c[k++] = 's'; c[k++] = 'h'; c[k++] = ' '; c[k++] = '\'';
+	for (i = 0; p[i]; i++) {
+		if (p[i] == '\'') { if (k + 4 >= 78) { say("The path is too long to run it from here."); return 0; } memcpy(c + k, "'\\''", 4); k += 4; }
+		else { if (k + 2 >= 78) { say("The path is too long to run it from here."); return 0; } c[k++] = p[i]; }
+	}
+	c[k++] = '\''; c[k] = 0; return 1;
+}
 static void erun(struct win *w) { struct edit *e = E(w); char c[80]; if (w->busy) save(w); if (w->busy || !e->path[0]) return; if (!how(c, e->path)) return; term_run(c, last_(e->path)); }
 static void copy_(struct win *w, int del) { struct edit *e = E(w); u32 a, z; sel_(e, &a, &z); if (!z) { a = bol(e, e->cur); z = eol(e, e->cur); if (z < e->n) z++; } if (z == a) return; clip_put(e->b + a, z - a); if (del && clipb) cut_(w, a, z); }
 static int lynish(struct win *w) { const char *p = E(w)->path; return *p ? ends(p, ".lyne") || ends(p, ".py") : w->app == APP_CODE; }
@@ -171,7 +181,7 @@ struct mon { u8 v[3][HN]; int n, np, top, sel, sure, at, rows, follow; struct { 
 static void mtick(struct win *w)
 {
 	struct mon *m = M(w); int i, j; char name[NAMELEN], b[400], path[40]; if (m->n == HN) { for (i = 0; i < 3; i++) memmove(m->v[i], m->v[i] + 1, HN - 1); m->n--; } m->v[0][m->n] = f.cpu; m->v[1][m->n] = f.total > 0 ? f.mem * 100 / f.total : 0; m->v[2][m->n++] = f.temp < 0 ? 0 : f.temp > 100 ? 100 : f.temp;
-	if (m->n % 3 == 1) { name[0] = 0; for (i = 0; i < m->np; i++) m->p[i].d |= 1u << 31; while (nextname("/proc", NULL, name, name) == 1) { int pid; const char *q; long n; u32 t, k; if (name[0] < '0' || name[0] > '9') continue; pid = num(name, NULL); fmt(path, "/proc/%s/stat", name); if ((n = load(path, b, sizeof b - 1)) <= 0) continue; b[n] = 0; for (q = b + n; q > b && *q != ')'; q--) ; if (q + 2 < b + n && q[2] == 'Z') continue;	/* it has ended, its shell has not looked yet */
+	if (m->n % 3 == 1) { name[0] = 0; for (i = 0; i < m->np; i++) m->p[i].d |= 1u << 31; while (nextname("/proc", NULL, name, name) == 1) { int pid; const char *q; long n; u32 t, k; if (name[0] < '0' || name[0] > '9') continue; pid = num(name, NULL); fmt(path, "/proc/%s/stat", name); if ((n = load(path, b, sizeof b - 1)) <= 0) continue; b[n] = 0; for (q = b + n; q > b && *q != ')'; q--) ; if (*q != ')' || q + 2 >= b + n) continue; if (q[2] == 'Z') continue;	/* it has ended, its shell has not looked yet */
 		{ const char *s = strchr(b, '('); char nm[20]; k = 0; if (!s) continue; for (s++; s < q && k < 19; s++) nm[k++] = *s; nm[k] = 0; for (t = 0, k = 0, q += 2; *q && k < 21; k++) { if (k == 11 || k == 12) t += num(q, NULL); while (*q && *q != ' ') q++; if (*q) q++; }
 			{ u32 vs = 0; char sm[80]; const char *z = sm; fmt(path, "/proc/%s/statm", name); if ((n = load(path, sm, 79)) > 0) { sm[n] = 0; for (k = 0; k < 5; k++) { while (*z && *z != ' ') z++; if (*z) z++; } vs = num(z, NULL) << 12; } for (i = 0; i < m->np && m->p[i].pid != pid; i++) ; if (i == m->np) { if (m->np == 24) continue; m->np++; m->p[i].t = t; } m->p[i].pid = pid; m->p[i].d = t - m->p[i].t; m->p[i].t = t; m->p[i].kb = vs >> 10; memcpy(m->p[i].name, nm, 20); } } }
 		for (i = j = 0; i < m->np; i++) if (!(m->p[i].d >> 31)) m->p[j++] = m->p[i]; m->np = j; for (i = 1; i < m->np; i++) for (j = i; j && (m->p[j].d > m->p[j - 1].d || (m->p[j].d == m->p[j - 1].d && m->p[j].kb > m->p[j - 1].kb)); j--) { __typeof__(m->p[0]) x = m->p[j]; m->p[j] = m->p[j - 1]; m->p[j - 1] = x; } }
@@ -260,7 +270,7 @@ static int copen(struct win *w, const char *a) { struct code *t = get(8192); if 
 static void cstop(struct win *w) { struct code *t = C(w); if (t->panel) app_term.close(&t->out), t->panel = 0; redraw(w); }
 static void crun(struct win *w)	/* saves, compiles and runs; what it says is below, and there it can be answered */
 {
-	struct code *t = C(w); char c[90]; if (w->busy) { save(w); redraw(w); if (w->busy) return; } if (!t->e.path[0]) { save(w); redraw(w); return; } if (!program(t->e.path) || ends(t->e.path, ".h")) { say("sc6531elyne, C and shell programs run here."); return; } if (!how(c, t->e.path)) return;
+	struct code *t = C(w); char c[90]; if (w->busy) { save(w); redraw(w); if (w->busy) return; } if (!t->e.path[0]) { save(w); redraw(w); return; } if (!ends(t->e.path, ".sh")) { say("Only shell (.sh) scripts run here on SC6531E."); return; } if (!how(c, t->e.path)) return;
 	cstop(w); t->e.err = 0; memset(&t->out, 0, sizeof t->out); t->out.used = t->out.max = 1; t->out.app = APP_CODE; t->out.w = w->w - LISTW(w); t->out.h = w->h / 3 + 1; if (app_term.open(&t->out, c) < 0) { say("Not enough memory."); return; } t->panel = 2; t->list = 0; redraw(w);
 }
 void code_done(struct win *out)	/* the program has ended: was there a complaint about a line? */

@@ -18,6 +18,10 @@ static int state(const char *n)	/* one line; 0 when it runs */
 }
 int service_main(int c, char **v)	/* service NAME VERB, or systemctl VERB NAME */
 {
+#ifndef RP2350
+	(void)c; (void)v;
+	return bad("not supported on SC6531E");
+#else
 	const char *n = c > 1 ? v[1] : NULL, *k = c > 2 ? v[2] : NULL; char p[40], name[NAMELEN] = ""; struct svc *s; struct stat64 st; int i; long r;
 	if (pico("mailbox", p, sizeof p) < 0) return bad("only root can do this");
 	if (me[0] == 's' && me[1] == 'y') { const char *t = n; n = k; k = t; }
@@ -36,6 +40,7 @@ int service_main(int c, char **v)	/* service NAME VERB, or systemctl VERB NAME *
 	sys(NR_kill, 1, 1);
 	for (i = 0; i < 70; i++) { nap(i < 5 ? 40 : 100); if (k[2] == 'o' ? !s || !s->pid : s->pid || !s->want || s->fails) break; }	/* st-o-p */
 	return k[2] == 'o' ? s && s->pid : (nap(200), !s->pid && s->want) ? state(n), 1 : 0;
+#endif
 }
 int crontab_main(int c, char **v)
 {
@@ -71,9 +76,13 @@ int logger_main(int c, char **v)	/* a line for dmesg, or one for each line of th
 static void address(u32 ip) { char b[20], *p = b; int i; for (i = 0; i < 4; i++, ip >>= 8) { u32 x = ip & 255; if (i) *p++ = '.'; if (x > 99) *p++ = '0' + x / 100; if (x > 9) *p++ = '0' + x / 10 % 10; *p++ = '0' + x % 10; } *p = 0; pf("%-16s", b); }
 int last_main(int c, char **v)
 {
+#ifndef RP2350
+	(void)c; (void)v;
+	return bad("not supported on SC6531E");
+#else
 	struct ts t; struct when w; char rule[80]; const char *z = tzrule(rule); u32 up, i, k, n; (void)c; (void)v;
 	if (pico("mailbox", scratch, 8) < 0) return bad("only root can do this");
-	do n = R32(0x400b0024), up = ((u64)n << 32 | R32(0x400b0028)) / 1000000; while (n != R32(0x400b0024));	/* the clock of core 1 */
+	up = now();
 	sys(NR_clock_gettime, 0, &t); t.s -= up;
 	if (me[4]) for (i = 0; i < NVISIT; i++) {	/* lastb: the newest first */
 		struct miss *m, *best = NULL; for (m = mbx->miss, k = 0; k < NVISIT; k++, m++) if (m->n && !(scratch[k + 8] == 'x') && (!best || m->when > best->when)) best = m;
@@ -85,6 +94,7 @@ int last_main(int c, char **v)
 		when(in, z, &w); stamp("%a %b %e %H:%M", in, &w); if (s->how == 'w') { pc('\n'); continue; } if (!s->out) { ps("   still here\n"); continue; } when(out, z, &w); stamp(" - %H:%M", out, &w); pf("  (%02u:%02u)\n", d / 60, d % 60);
 	}
 	pf("\nsince the start of the board, at most the last %u\n", NVISIT); return 0;
+#endif
 }
 /* ---- firewall: rules in /etc/firewall, looked at on core 1 before a connection costs anything ---- */
 #define RULES "/etc/firewall"
@@ -101,6 +111,10 @@ static int rule_(const char *p, struct rule *r)	/* "allow ADDRESS[/BITS]|all [PO
 static void rules_(const struct rule *t, u32 n) { u32 i; mbx->rules = FW_SHUT; __asm volatile("" ::: "memory"); for (i = 0; i < n && i < NRULE; i++) mbx->rule[i] = t[i]; __asm volatile("" ::: "memory"); mbx->rules = n; }
 int firewall_main(int c, char **v)
 {
+#ifndef RP2350
+	(void)c; (void)v;
+	return bad("not supported on SC6531E");
+#else
 	char *const f = scratch, *p, *q; struct rule t[NRULE]; u32 n = 0, l = 0, i, del = 0; long r; const char *k = c > 1 ? v[1] : "";
 	if (pico("mailbox", f, 8) < 0) return bad("only root can do this");
 	if ((r = load(RULES, f, 1400)) < 0) r = 0; if (r == 1399) return bad(RULES " is too long");
@@ -119,4 +133,5 @@ int firewall_main(int c, char **v)
 	if (c == 1) { pf(n ? "the first that fits counts, everybody else may come in; %u attempts kept out\n" : "no rules: everybody may come in\n", mbx->turned); return 0; }
 	if (del && del != ~0u) return bad("there is no such rule"); if (k[0] != 'l' && (store(RULES ".new", f, strlen(f)) || (r = sys(NR_rename, RULES ".new", RULES)) < 0)) return 1;
 	rules_(t, n); return 0;
+#endif
 }

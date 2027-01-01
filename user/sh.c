@@ -8,7 +8,7 @@
 #define arena (scratch + LINE)		/* words of the command being run */
 #define ARENA (sizeof scratch - LINE)
 #define PAGE 4096u
-char scratch[1920];
+char scratch[1920] __attribute__((aligned(8)));
 static struct termios cooked;
 static char envbuf[512], *env_[NENV + 1];
 static const char *p;			/* parse position */
@@ -58,7 +58,7 @@ static int isassign(const char *w) { if (!isalpha_(*w)) return 0; while (isname(
 static char *ap, *aend;			/* where words are built */
 static u8 over;				/* something did not fit */
 static u8 split, skip, dry, many, glob;	/* a value has blanks; do not run $(..); only parsing; "$@" was here; * ? [ were here */
-static void put(int c) { if (ap < aend - 1) *ap++ = c; else over = 1; }
+static void put(int c) { if (ap < aend - 1) *ap++ = c; else { over = 1; if (c == 0 && ap < aend) *ap = 0; } }
 static void puts_(const char *s, int q) { for (; s && *s; s++) { put(*s); if (!q && (*s == ' ' || *s == '\n' || *s == '\t')) split = 1; } }
 static void putn(int v) { char b[12], *q = b + 11; u32 n = v < 0 ? -v : v; *q = 0; do *--q = '0' + n % 10; while (n /= 10); if (v < 0) put('-'); puts_(q, 1); }
 static void subst(int end); static void dollar(int q);
@@ -633,14 +633,17 @@ static void define(const char *n, u32 l, const char *b, u32 k)
 int echo_main(int, char **), printf_main(int, char **), test_main(int, char **);
 static void within(const char *text)	/* runs a piece of text in the middle of another */
 { const char *o = p, *hn = hd_nl, *he = hd_end; char *m = ap; p = text; list(1, NULL); if (more) more = 0, syntax(); p = o; ap = m; hd_nl = hn; hd_end = he; }
+static char *cur_set_page;
 static void call(const char *body, struct cmd *c)
 {
-	char **op = pos, **a; int on = npos, i; const char *o = p, *hn = hd_nl, *he = hd_end; char *m = ap;
+	char **op = pos, **a, *opg = cur_set_page; int on = npos, i; const char *o = p, *hn = hd_nl, *he = hd_end; char *m = ap;
 	ap = (char *)(((u32)ap + 3) & ~3u); a = (char **)ap; ap += 4 * (c->argc + 1);
 	if (ap > aend - 32) { ap = m; bad("functions are nested too deeply"); intr = 1; status = 1; return; }
 	for (i = 0; i < c->argc; i++) a[i] = c->argv[i];
 	if (npos) a[0] = pos[0];
-	pos = a; npos = c->argc; p = body; status = 0; pending(); block(1); ret = 0; pos = op; npos = on; p = o; ap = m; hd_nl = hn; hd_end = he;
+	pos = a; npos = c->argc; cur_set_page = NULL; p = body; status = 0; pending(); block(1); ret = 0;
+	if (cur_set_page) sys(NR_munmap, cur_set_page, PAGE);
+	cur_set_page = opg; pos = op; npos = on; p = o; ap = m; hd_nl = hn; hd_end = he;
 }
 static int read_builtin(struct cmd *c)	/* read [-rs] [-p TEXT] NAME.. */
 {
@@ -747,10 +750,10 @@ static void __attribute__((noinline)) builtin(struct cmd *c, int k)
 		if (a < 2) { print_sorted(); status = 0; break; }
 		for (i = 1; i < a && (v[i][0] == '-' || v[i][0] == '+') && strcmp(v[i], "--"); i++) { r = v[i][0] == '-'; if (strchr(v[i], 'e')) opt_e = r; if (strchr(v[i], 'x')) opt_x = r; }
 		if (i < a) {		/* new $1.. in a page of their own */
-			char *g = page(), *s = g + 4 * (a + 1), **w = (char **)g; int m = 1; static char *old; if (!g) { status = fail("set", 12); break; }
+			char *g = page(), *s = g + 4 * (a + 1), **w = (char **)g; int m = 1; if (!g) { status = fail("set", 12); break; }
 			if (!strcmp(v[i], "--")) i++;
 			w[0] = npos ? pos[0] : "sh"; for (; i < a; i++) { u32 l = strlen(v[i]) + 1; if (s + l > g + PAGE) break; memcpy(s, v[i], l); w[m++] = s; s += l; }
-			pos = w; npos = m; if (old) sys(NR_munmap, old, PAGE); old = g;
+			pos = w; npos = m; if (cur_set_page) sys(NR_munmap, cur_set_page, PAGE); cur_set_page = g;
 		}
 		status = 0; break;
 	case 24: case 5: for (i = 1; i < a; i++) if (v[i][0] != '-') { if (k == 24 || function(v[i])) define(v[i], strlen(v[i]), NULL, 0); else setvar(v[i]); } status = 0; break;
@@ -763,9 +766,9 @@ static void __attribute__((noinline)) builtin(struct cmd *c, int k)
 		break;
 	case 6: idle = 1; if (a > 1) for (i = 1; i < a && !caught; i++) await(v[i][0] == '%' && (r = which(v[i])) >= 0 ? jobs[r].pg : (int)num(v[i], NULL)); else { while ((r = sys(NR_wait4, -1, 0, 1, 0)) >= 0 && !pending() && !caught && !exiting) if (!r) nap(50); if (!exiting) status = 0; } idle = 0; break;
 	case 7: status = 0; break;
-	case 8: case 9: { char **op = pos; int on = npos; if (a < 2) { status = fail(n, 22); break; } if (a > 2) pos = v + 1, npos = a - 1; if ((i = source(v[1])) < 0) status = fail(v[1], i); ret = 0; pos = op; npos = on; break; }
+	case 8: case 9: { char **op = pos, *opg = cur_set_page; int on = npos; if (a < 2) { status = fail(n, 22); break; } if (a > 2) { pos = v + 1; npos = a - 1; cur_set_page = NULL; } if ((i = source(v[1])) < 0) status = fail(v[1], i); ret = 0; if (a > 2) { if (cur_set_page) sys(NR_munmap, cur_set_page, PAGE); cur_set_page = opg; pos = op; npos = on; } break; }
 	case 10: status = read_builtin(c); break;
-	case 11: r = a > 1 ? num(v[1], NULL) : 1; if (r >= npos) { status = 1; if (npos) npos = 1; break; } { char *z = pos[0]; pos += r; npos -= r; if (pos[0] != z) pos[0] = z; } status = 0; break;
+	case 11: { const char *e = NULL; u32 sh = a > 1 ? num(v[1], &e) : 1; if (a > 1 && (!e || *e)) { status = bad("shift: bad count"); break; } if (sh >= (u32)npos) { status = 1; if (npos) npos = 1; break; } { char *z = pos[0]; pos += sh; npos -= (int)sh; if (pos[0] != z) pos[0] = z; } status = 0; break; }
 	case 12: case 13: brk = a > 1 ? num(v[1], NULL) : 1; cont = k == 13; status = 0; break;
 	case 14: ret = 1; if (a > 1) status = num(v[1], NULL) & 255; break;
 	case 15: { char *m = ap; for (i = 1; i < a; i++) { if (i > 1) put(' '); puts_(v[i], 1); } put(0); if (over) { over = 0; status = bad("eval: too long"); } else within(m); ap = m; break; }

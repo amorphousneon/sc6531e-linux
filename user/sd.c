@@ -69,10 +69,14 @@ static int fat_is_bpb(const u8 *b)
 {
 	u16 bps = rd16(b + 11);
 	u8 spc = b[13];
+	u16 rsv = rd16(b + 14);
+	u8 nfats = b[16];
+	u32 tot32 = rd32(b + 32);
 	u32 fsz32 = rd32(b + 36);
+	u32 root_c = rd32(b + 44);
 	return b[510] == 0x55 && b[511] == 0xaa && bps == 512 && spc != 0 &&
-	       (spc & (spc - 1)) == 0 && rd16(b + 22) == 0 && fsz32 != 0 &&
-	       rd32(b + 44) >= 2u;
+	       (spc & (spc - 1)) == 0 && rsv >= 1u && nfats >= 1u &&
+	       rd16(b + 22) == 0 && tot32 != 0 && fsz32 != 0 && root_c >= 2u;
 }
 
 static int fat_mount(struct fat32 *f)
@@ -132,10 +136,30 @@ static int fat_mount(struct fat32 *f)
 	f->fat_sec = rd32(f->sec + 36);
 	f->total_sec = rd32(f->sec + 32);
 	f->root_clus = rd32(f->sec + 44);
-	f->fat_lba = part_lba + rsv;
-	f->data_lba = f->fat_lba + nfats * f->fat_sec;
-	dsec = f->total_sec > (rsv + nfats * f->fat_sec) ? (f->total_sec - rsv - nfats * f->fat_sec) : 0;
-	f->max_clus = dsec / f->spc + 2u;
+	{
+		u64 fat_lba64 = (u64)part_lba + (u64)rsv;
+		u64 fat_total64 = (u64)nfats * (u64)f->fat_sec;
+		u64 data_lba64 = fat_lba64 + fat_total64;
+		u64 meta_sec64 = (u64)rsv + fat_total64;
+		u64 max_clus64;
+
+		if (fat_lba64 > 0xffffffffull || data_lba64 > 0xffffffffull ||
+		    (u64)f->total_sec <= meta_sec64) {
+			sys(NR_close, f->fd);
+			return -22;
+		}
+		dsec = (u32)((u64)f->total_sec - meta_sec64);
+		max_clus64 = (u64)(dsec / f->spc) + 2ull;
+		if (max_clus64 > 0x0ffffff0ull)
+			max_clus64 = 0x0ffffff0ull;
+		f->fat_lba = (u32)fat_lba64;
+		f->data_lba = (u32)data_lba64;
+		f->max_clus = (u32)max_clus64;
+		if (f->root_clus < 2u || f->root_clus >= f->max_clus) {
+			sys(NR_close, f->fd);
+			return -22;
+		}
+	}
 
 	for (i = 0; i < 11; i++)
 		f->label[i] = (char)f->sec[71 + i];
@@ -176,6 +200,15 @@ static void fmt_83(const u8 *e, char *out)
 	out[k] = 0;
 }
 
+static u8 lfn_csum(const u8 *e)
+{
+	u8 sum = 0;
+	int i;
+	for (i = 0; i < 11; i++)
+		sum = (u8)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + e[i]);
+	return sum;
+}
+
 static void lfn_part(const u8 *e, char *lfn, u32 max)
 {
 	static const u8 offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
@@ -206,14 +239,19 @@ static int dir_iter(struct fat32 *f, u32 dir_clus,
 		    int (*cb)(const struct dent *d, void *arg), void *arg)
 {
 	char lfn[132];
-	u32 lfn_ok = 0;
+	u32 lfn_ok = 0, lfn_expect = 0;
+	u8 lfn_sum = 0;
 	u32 clus = dir_clus;
 	u32 limit = 1024;
 	u32 s, i;
 
 	lfn[0] = 0;
-	while (clus >= 2u && clus < 0x0ffffff8u && limit--) {
-		u32 base = f->data_lba + (clus - 2u) * f->spc;
+	while (clus >= 2u && clus < f->max_clus && clus < 0x0ffffff7u && limit--) {
+		u64 base64 = (u64)f->data_lba + (u64)(clus - 2u) * (u64)f->spc;
+		u32 base;
+		if (base64 + f->spc > 0x100000000ull)
+			return -5;
+		base = (u32)base64;
 		for (s = 0; s < f->spc; s++) {
 			if (sd_read_sec(f, base + s, f->sec) < 0)
 				return -5;
@@ -228,21 +266,35 @@ static int dir_iter(struct fat32 *f, u32 dir_clus,
 					continue;
 				}
 				if (attr == 0x0f) {
+					u32 seq = e[0] & 0x1fu;
 					if (e[0] & 0x40) {
-						memset(lfn, 0, sizeof(lfn));
-						lfn_ok = 1;
-					}
-					if (lfn_ok)
+						if (seq == 0 || seq > 10) {
+							lfn_ok = 0;
+							lfn_expect = 0;
+						} else {
+							memset(lfn, 0, sizeof(lfn));
+							lfn_ok = 1;
+							lfn_sum = e[13];
+							lfn_part(e, lfn, sizeof(lfn));
+							lfn_expect = seq - 1u;
+						}
+					} else if (lfn_ok && seq > 0 && seq == lfn_expect && e[13] == lfn_sum) {
 						lfn_part(e, lfn, sizeof(lfn));
+						lfn_expect = seq - 1u;
+					} else {
+						lfn_ok = 0;
+						lfn_expect = 0;
+					}
 					continue;
 				}
 				if (attr & 0x08) {	/* volume label */
 					lfn_ok = 0;
+					lfn_expect = 0;
 					continue;
 				}
 				{
 					struct dent d;
-					if (lfn_ok && lfn[0]) {
+					if (lfn_ok && lfn_expect == 0 && lfn_sum == lfn_csum(e) && lfn[0]) {
 						u32 n = strlen(lfn);
 						if (n >= sizeof(d.name)) n = sizeof(d.name) - 1;
 						memcpy(d.name, lfn, n);
@@ -251,6 +303,7 @@ static int dir_iter(struct fat32 *f, u32 dir_clus,
 						fmt_83(e, d.name);
 					}
 					lfn_ok = 0;
+					lfn_expect = 0;
 					d.attr = attr;
 					d.clus = ((u32)rd16(e + 20) << 16) | rd16(e + 26);
 					d.size = rd32(e + 28);
@@ -301,8 +354,11 @@ static int resolve_path(struct fat32 *f, const char *path, struct dent *out, int
 	for (;;) {
 		u32 n = 0;
 		struct find_ctx fc;
-		while (*p && *p != '/' && n < sizeof(part) - 1)
+		while (*p && *p != '/') {
+			if (n >= sizeof(part) - 1)
+				return -36;	/* -ENAMETOOLONG */
 			part[n++] = *p++;
+		}
 		part[n] = 0;
 		while (*p == '/') p++;
 		if (!n)
@@ -351,12 +407,22 @@ static int stream_file(struct fat32 *f, const struct dent *d, int out_fd)
 {
 	u32 left = d->size;
 	u32 clus = d->clus;
-	u32 s;
+	u32 steps = 0, s;
+	u32 max_steps = f->max_clus;
 
 	if (d->attr & 0x10)
 		return bad("is a directory");
-	while (left && clus >= 2u && clus < 0x0ffffff8u) {
-		u32 base = f->data_lba + (clus - 2u) * f->spc;
+	while (left) {
+		u64 base64;
+		u32 base;
+		if (clus < 2u || clus >= f->max_clus || clus >= 0x0ffffff7u)
+			return bad("truncated or corrupt FAT chain");
+		if (++steps > max_steps)
+			return bad("FAT cluster cycle detected");
+		base64 = (u64)f->data_lba + (u64)(clus - 2u) * (u64)f->spc;
+		if (base64 + f->spc > 0x100000000ull)
+			return fail("/dev/sd0", -5);
+		base = (u32)base64;
 		for (s = 0; s < f->spc && left; s++) {
 			u32 n = left < 512u ? left : 512u;
 			if (sd_read_sec(f, base + s, f->sec) < 0)
@@ -372,8 +438,14 @@ static int stream_file(struct fat32 *f, const struct dent *d, int out_fd)
 			}
 			left -= n;
 		}
-		if (left)
-			clus = fat_next(f, clus);
+		if (left) {
+			u32 next = fat_next(f, clus);
+			if (next == 0x0ffffff7u)
+				return bad("bad FAT cluster");
+			if (next == clus)
+				return bad("FAT cluster cycle detected");
+			clus = next;
+		}
 	}
 	if (out_fd == 1)
 		flush();

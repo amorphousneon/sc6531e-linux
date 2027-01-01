@@ -105,7 +105,7 @@ static u32 dsr_row, dsr_col;
 /* Minimal CSI escape parser for /bin/sh line editing */
 enum { ESC_NONE = 0, ESC_SEEN, ESC_CSI };
 static int esc_state, esc_priv;
-static int esc_p[2], esc_np, esc_cur;
+static u32 esc_p[2], esc_np, esc_cur;
 
 /* Deferred flush + cursor blink timers */
 static struct work_struct lcd_flush_work;
@@ -381,7 +381,8 @@ static void lcd_put_char_locked(char ch)
 	}
 	if (esc_state == ESC_CSI) {
 		if (ch >= '0' && ch <= '9') {
-			esc_cur = esc_cur * 10 + (ch - '0');
+			u32 d = (u32)(ch - '0');
+			esc_cur = (esc_cur <= 6553u) ? (esc_cur * 10u + d) : 65535u;
 			if (esc_np == 0)
 				esc_np = 1;
 			if (esc_np <= 2)
@@ -391,8 +392,7 @@ static void lcd_put_char_locked(char ch)
 		if (ch == ';') {
 			if (esc_np == 0)
 				esc_np = 1;
-			if (esc_np < 2)
-				esc_np++;
+			esc_np++;
 			esc_cur = 0;
 			return;
 		}
@@ -577,15 +577,16 @@ static void lcdcon_write(struct console *co, const char *s, unsigned int count)
 	spin_lock_irqsave(&lcd_buf_lock, flags);
 	for (i = 0; i < count; i++)
 		lcd_put_char_locked(s[i]);
-	if (oops_in_progress || !lcd_tty_active) {
+	if (oops_in_progress) {
 		lcd_render_to_fb_locked(cur_x < fb_cols ? cur_x : fb_cols - 1,
 					cur_y < fb_rows ? cur_y : fb_rows - 1,
 					0, 0, kpd_mode, 0u);
 		lcd_dirty = 0;
-		lcdcon_flush_hw();
 		spin_unlock_irqrestore(&lcd_buf_lock, flags);
+		lcdcon_flush_hw();
 		return;
 	}
+	lcd_dirty = 1;
 	spin_unlock_irqrestore(&lcd_buf_lock, flags);
 	schedule_work(&lcd_flush_work);
 }
@@ -1047,6 +1048,7 @@ static int __init sc6531e_lcdcon_init(void)
 	writel_relaxed((readl_relaxed(lcdc_base + LCDC_IMG_CTRL) & ~0x3f2u) |
 		       (5u << 4) | (2u << 8) | 1u,
 		       lcdc_base + LCDC_IMG_CTRL);
+	INIT_WORK(&lcd_flush_work, lcd_flush_work_fn);
 	lcdcon_ready = 1;
 
 	register_console(&sc_lcd_console);
@@ -1063,7 +1065,6 @@ static int __init sc6531e_lcdtty_init(void)
 	if (!lcdcon_ready)
 		return -ENODEV;
 
-	INIT_WORK(&lcd_flush_work, lcd_flush_work_fn);
 	timer_setup(&lcd_cursor_timer, lcd_cursor_cb, 0);
 	mod_timer(&lcd_cursor_timer, jiffies + msecs_to_jiffies(500));
 

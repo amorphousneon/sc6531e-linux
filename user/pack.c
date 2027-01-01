@@ -140,6 +140,12 @@ static void member(struct tar *t)	/* a complete header is in b */
 	if (parents(nm)) { t->err = bad("a name that goes through a link was left out"); return; } k = 0;
 	if (t->kind == '5') { for (i = strlen(nm); i && nm[i - 1] == '/'; ) nm[--i] = 0; if (i) sys(NR_mkdir, nm, t->mode); if (t->keep) owned(t); return; }
 	if (t->kind != '0' && t->kind != '7' && t->kind != '1' && t->kind != '2') return;
+	if (t->kind == '1' || t->kind == '2') {
+		const char *ln = (const char *)b + 157, *q = ln;
+		int bad_ln = (*q == '/');
+		while (!bad_ln && *q) { if (q[0] == '.' && q[1] == '.' && (!q[2] || q[2] == '/')) bad_ln = 1; while (*q && *q != '/') q++; if (*q == '/') q++; }
+		if (bad_ln) { t->err = bad("a link target outside this directory was left out"); return; }
+	}
 	sys(NR_unlink, nm);
 	if (t->kind == '1') k = sys(NR_link, b + 157, nm); else if (t->kind == '2') k = sys(NR_symlink, b + 157, nm); else if ((k = sys(NR_open, nm, 01101, t->mode & 0777)) >= 0) { t->out = k; if (!t->left) closing(t); }
 	if (k < 0) t->err = fail(nm, k); else if (t->keep && t->kind == '2') sys(198, nm, t->uid, t->gid);
@@ -300,7 +306,7 @@ int backup_main(int c, char **v)
 	else if (term(1, NULL)) return bad("this is for a file on another computer: ssh root@pico.local backup > pico.tgz"); else { int k = sys(NR_open, "/dev/kmsg", 1, 0); if (k >= 0) sys(NR_dup2, k, 2), sys(NR_close, k); }	/* over SSH, errors would land between the data: they are for dmesg */
 	t->d->out = t->fd; begin(t->d); sys(NR_sync);
 	sys(NR_clock_gettime, 0, &now); when(now.s, tzrule(rb), &w); load("/etc/hostname", n, 24); for (l = 0; n[l] > ' '; l++) ; n[l] = 0;
-	flush(); { int p[2]; if (sys(NR_pipe2, p, 02000000) < 0) return 1; ofd = p[1]; pf("sc6531e-linux %s, %s, ", VERSION, n[0] ? n : "sc6531e"); stamp("%F %H:%M", now.s, &w); pc('\n'); flush(); ofd = 1; l = sys(NR_read, p[0], x, 200); sys(NR_close, p[0]); sys(NR_close, p[1]); }
+	flush(); { int p[2]; long rd; if (sys(NR_pipe2, p, 02000000) < 0) return 1; ofd = p[1]; pf("sc6531e-linux %s, %s, ", VERSION, n[0] ? n : "sc6531e"); stamp("%F %H:%M", now.s, &w); pc('\n'); flush(); ofd = 1; rd = sys(NR_read, p[0], x, 200); sys(NR_close, p[0]); sys(NR_close, p[1]); if (rd < 0) return fail("backup", rd); l = (u32)rd; }
 	memcpy(t->b, MARK, sizeof MARK); octal(t->b + 100, 8, 0600); octal(t->b + 108, 8, 0); octal(t->b + 116, 8, 0); octal(t->b + 124, 12, l); octal(t->b + 136, 12, now.s); t->b[156] = '0'; memcpy(t->b + 257, "ustar", 6); memcpy(t->b + 263, "00", 2); put(t);
 	memset(t->b, 0, 512); memcpy(t->b, x, l); tput(t, t->b, 512); sys(NR_chdir, "/"); n[0] = 0;
 	while (nextname("/data", ALL, n, n) > 0) if (strncmp(n, ".update", 7) && strncmp(n, ".restore", 8)) { memcpy(path, "data/", 5); memcpy(path + 5, n, strlen(n) + 1); r |= tadd(t, path, 1024); }

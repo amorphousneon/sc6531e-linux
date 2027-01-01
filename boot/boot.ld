@@ -36,5 +36,7 @@ SECTIONS {
 		. = ALIGN(4);
 		__bss_end = .;
 	}
+	ASSERT(__payload_start <= 0x04008000, "boot stub overlaps Linux Image destination 0x04008000")
+	ASSERT(__bss_end <= 0x041f0000, "sc6531e-linux .bss overlaps LZMA_TMP_BUF 0x041f0000")
 	/DISCARD/ : { *(.ARM.*) *(.comment) *(.note*) *(.eh_frame*) }
 }

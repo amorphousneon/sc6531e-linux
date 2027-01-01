@@ -27,16 +27,40 @@ static int key(void)
 }
 static int key1(void)
 {
-	u8 c, d[4]; int i; struct { int fd; short ev, re; } p = { 0, 1, 0 };
+	u8 c, d[12]; int i; struct { int fd; short ev, re; } p = { 0, 1, 0 };
 	while (sys(NR_poll, &p, 1, 400) == 0) if (resized()) return -2;	/* look now and then whether the window changed */
 	if (sys(NR_read, 0, &c, 1) != 1) return -1;
 	if (c != 27) return c;
-	for (i = 0; i < 3 && sys(NR_poll, &p, 1, 60) > 0 && sys(NR_read, 0, d + i, 1) == 1; i++) if (i ? (d[i] | 32) >= 'a' || d[i] == '~' : d[0] != '[' && d[0] != 'O') { i++; break; }
+	for (i = 0; i < 11 && sys(NR_poll, &p, 1, 60) > 0 && sys(NR_read, 0, d + i, 1) == 1; ) {
+		u8 b = d[i++];
+		if (i == 1) {
+			if (b != '[' && b != 'O') break;
+		} else if (b >= 0x40 && b <= 0x7e) {
+			break;
+		}
+	}
 	if (!i) return 27;
 	if (i == 1) return 512 + (d[0] | 32);	/* Alt */
-	c = d[1];
-	if (c >= '0' && c <= '9') return 256 + (c == '3' ? 'X' : c == '5' ? 'U' : c == '6' ? 'V' : c == '1' || c == '7' ? 'H' : 'F');
-	return 256 + c;
+	c = d[i - 1];
+	if (d[0] == '[' && c == '~') {
+		if (i == 3) {
+			c = d[1];
+			if (c == '1' || c == '7') return 256 + 'H';
+			if (c == '2') return 0;		/* Insert (ignore) */
+			if (c == '3') return 256 + 'X';
+			if (c == '4' || c == '8') return 256 + 'F';
+			if (c == '5') return 256 + 'U';
+			if (c == '6') return 256 + 'V';
+		} else if (i == 4 && d[1] == '2' && d[2] == '1') {
+			return 24;			/* F10 -> ^X (nano exit) */
+		}
+		return 0;				/* ignore unknown F-keys / tilde sequences */
+	}
+	if (d[0] == '[' && (c == 'A' || c == 'B' || c == 'C' || c == 'D' || c == 'H' || c == 'F'))
+		return 256 + c;
+	if (d[0] == 'O' && (c == 'A' || c == 'B' || c == 'C' || c == 'D' || c == 'H' || c == 'F'))
+		return 256 + c;
+	return 0;
 }
 static int cont(u32 i) { return i < n && (t[i] & 0xc0) == 0x80; }	/* middle of a character */
 static u32 begin(u32 i) { while (i && t[i - 1] != '\n') i--; return i; }
@@ -197,7 +221,7 @@ static const char keyhelp[] = "nano: arrows move, ^O or ^S saves, ^X leaves, ^K 
 
 static int nano_key(int k)		/* 1 to leave */
 {
-	static u32 where; static u8 typing; char b[80]; int r;
+	static u32 where; static u8 typing; char b[128]; int r;
 	if (k != 11) where = ~0u;
 	if (!(typing && ((k >= 32 && k < 256) || k == '\r'))) { typing = 0; }
 	if (k == 24) {	/* ^X */
@@ -208,7 +232,7 @@ static int nano_key(int k)		/* 1 to leave */
 		return 1;
 	}
 	if (k == 15) {	/* ^O */
-	write:	memcpy(b, path, strlen(path) + 1); full = 1; r = ask("File Name to Write: ", b, 80);
+	write:	memcpy(b, path, strlen(path) + 1); full = 1; r = ask("File Name to Write: ", b, 120);
 		if (r <= 0) { note = "Cancelled"; return 0; }
 		if (!save(b)) { if (strcmp(b, path)) memcpy(path, b, r + 1); return k == 24; }
 		return 0;

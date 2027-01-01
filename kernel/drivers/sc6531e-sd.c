@@ -122,7 +122,7 @@ static u32 sd_last_cmd;
 static int sd_last_err;
 static u32 sd_last_int_st;
 
-static u8 sd_bounce[SD_SECTOR_SIZE];
+static u8 sd_bounce[SD_SECTOR_SIZE] __aligned(4);
 static u32 sd_bounce_lba;
 static int sd_bounce_valid;
 
@@ -203,6 +203,13 @@ static void sdio_ahb_reset(void)
 		iounmap(rst_c);
 }
 
+static void sdio_reset_cmd_dat(void)
+{
+	writel_relaxed(readl_relaxed(sdio_base + SDIO_CTRL2) | BIT(25) | BIT(26),
+		       sdio_base + SDIO_CTRL2);
+	sdio_wait_mask(SDIO_CTRL2, BIT(25) | BIT(26), 0, 50);
+}
+
 static int sdio_cmd(u32 cmd_tr, u32 arg, u32 cmd_int, u8 *data, u32 size, u32 *resp)
 {
 	u32 clr = 0x11ff01ffu;
@@ -236,12 +243,12 @@ static int sdio_cmd(u32 cmd_tr, u32 arg, u32 cmd_int, u8 *data, u32 size, u32 *r
 		u32 i;
 		u32 *p = (u32 *)data;
 
+		deadline = jiffies + msecs_to_jiffies(500);
 		for (i = 0; i < size; i += 4) {
-			deadline = jiffies + msecs_to_jiffies(500);
 			for (;;) {
 				st = readl_relaxed(sdio_base + SDIO_INT_ST);
-				if (st & SDIO_INT_ERR) {
-					ret = -EIO;
+				if (st & (SDIO_INT_ERR | SDIO_INT_DATA_TIMEOUT | SDIO_INT_CMD_TIMEOUT)) {
+					ret = (st & (SDIO_INT_DATA_TIMEOUT | SDIO_INT_CMD_TIMEOUT)) ? -ETIMEDOUT : -EIO;
 					goto out;
 				}
 				if (readl_relaxed(sdio_base + SDIO_STATE) & BIT(11))
@@ -285,10 +292,13 @@ static int sdio_cmd(u32 cmd_tr, u32 arg, u32 cmd_int, u8 *data, u32 size, u32 *r
 		}
 	}
 
-	if ((st & SDIO_INT_ERR) || !(st & SDIO_INT_CMD_COMPLETE))
-		ret = (st & SDIO_INT_CMD_TIMEOUT) ? -ETIMEDOUT : -EIO;
+	if ((st & (SDIO_INT_ERR | SDIO_INT_CMD_TIMEOUT | SDIO_INT_DATA_TIMEOUT)) ||
+	    !(st & SDIO_INT_CMD_COMPLETE))
+		ret = (st & (SDIO_INT_CMD_TIMEOUT | SDIO_INT_DATA_TIMEOUT)) ? -ETIMEDOUT : -EIO;
 
 out:
+	if (ret)
+		sdio_reset_cmd_dat();
 	sd_last_int_st = st;
 	sd_last_err = ret;
 	sdio_sdclk_off();
@@ -364,10 +374,10 @@ static int sc_sd_hw_init_locked(void)
 	sdio_sdfreq_val(0x40u);
 	ret = sdio_intclk_on();
 	if (ret)
-		return ret;
+		goto err_pwr_off;
 	ret = sdio_sdclk_on();
 	if (ret)
-		return ret;
+		goto err_pwr_off;
 	msleep(100);
 	sdio_data_timeout(14u);
 
@@ -388,7 +398,7 @@ static int sc_sd_hw_init_locked(void)
 		}
 		if (ret == -ETIMEDOUT)
 			break;
-		return ret;
+		goto err_pwr_off;
 	}
 
 	/* CMD55 + ACMD41 */
@@ -400,8 +410,10 @@ static int sc_sd_hw_init_locked(void)
 				       SDIO_ACMD41_INT, NULL, 0, resp);
 		if (!ret && (s32)resp[0] < 0)
 			break;
-		if (time_after(jiffies, deadline))
-			return -ENODEV;
+		if (time_after(jiffies, deadline)) {
+			ret = -ENODEV;
+			goto err_pwr_off;
+		}
 		msleep(20);
 	}
 
@@ -416,29 +428,37 @@ static int sc_sd_hw_init_locked(void)
 	/* CMD2: ALL_SEND_CID */
 	ret = sdio_cmd(SDIO_CMD2_TR, 0, SDIO_INT_R2, NULL, 0, resp);
 	if (ret)
-		return ret;
+		goto err_pwr_off;
 
 	/* CMD3: SEND_RELATIVE_ADDR */
 	ret = sdio_cmd(SDIO_CMD3_TR, 0, SDIO_INT_COMMON, NULL, 0, resp);
 	if (ret)
-		return ret;
+		goto err_pwr_off;
 	rca = resp[0] & 0xffff0000u;
 	sd_rca = rca >> 16;
 
 	/* CMD9: SEND_CSD (capacity extraction; SDHCI R2 omits CRC7 byte) */
 	ret = sdio_cmd(SDIO_CMD9_TR, rca, SDIO_INT_R2, NULL, 0, resp);
 	if (ret)
-		return ret;
+		goto err_pwr_off;
 	csd_ver = (resp[3] >> 22) & 3u;
 	if (csd_ver == 1u) {
 		u32 c_size = (resp[1] >> 8) & 0x3fffffu;
-		sd_sectors = (c_size + 1u) * 1024u;
-	} else {
+		u64 secs = (u64)(c_size + 1u) * 1024u;
+		sd_sectors = secs > 0xffffffffu ? 0xffffffffu : (u32)secs;
+	} else if (csd_ver == 0u) {
 		u32 read_bl_len = (resp[2] >> 8) & 0xfu;
 		u32 c_size = ((resp[2] & 0x3u) << 10) | ((resp[1] >> 22) & 0x3ffu);
 		u32 c_size_mult = (resp[1] >> 7) & 0x7u;
 		u32 shift = c_size_mult + 2u + read_bl_len;
-		sd_sectors = (shift >= 9u) ? ((c_size + 1u) << (shift - 9u)) : 0u;
+		u64 secs = (shift >= 9u && shift < 41u) ? ((u64)(c_size + 1u) << (shift - 9u)) : 0u;
+		sd_sectors = secs > 0xffffffffu ? 0xffffffffu : (u32)secs;
+	} else {
+		sd_sectors = 0u;
+	}
+	if (!sd_sectors) {
+		ret = -ENODEV;
+		goto err_pwr_off;
 	}
 
 	/* Switch to ~24 MHz default speed (skip optional CMD6 HS for safety). */
@@ -447,7 +467,7 @@ static int sc_sd_hw_init_locked(void)
 	/* CMD7: SELECT_CARD */
 	ret = sdio_cmd(SDIO_CMD7_TR, rca, SDIO_INT_COMMON, NULL, 0, resp);
 	if (ret)
-		return ret;
+		goto err_pwr_off;
 
 	/* Try 4-bit bus width (CMD55 + ACMD6); keep 1-bit if card declines. */
 	ret = sdio_cmd(SDIO_CMD55_TR, rca, SDIO_INT_COMMON, NULL, 0, NULL);
@@ -460,7 +480,7 @@ static int sc_sd_hw_init_locked(void)
 	/* CMD16: SET_BLOCKLEN = 512 */
 	ret = sdio_cmd(SDIO_CMD16_TR, SD_SECTOR_SIZE, SDIO_INT_COMMON, NULL, 0, resp);
 	if (ret)
-		return ret;
+		goto err_pwr_off;
 
 	sd_state = 1;
 	sd_last_err = 0;
@@ -468,6 +488,17 @@ static int sc_sd_hw_init_locked(void)
 		sd_type == 2 ? "SDHC/SDXC" : "SDSC",
 		sd_rca, sd_sectors, sd_sectors >> 11);
 	return 0;
+
+err_pwr_off:
+	sdio_sdclk_off();
+	writel_relaxed(readl_relaxed(sdio_base + SDIO_CTRL2) & ~1u,
+		       sdio_base + SDIO_CTRL2);
+	sc6531e_adi_update_bits(ADI_LDO_SD_REG2, 0u, 1u);
+	sd_sectors = 0;
+	sd_type = 0;
+	sd_rca = 0;
+	sd_last_err = ret;
+	return ret;
 }
 
 static int sc_sd_ensure_ready_locked(void)
@@ -483,7 +514,9 @@ static int sc_sd_read_sector_locked(u32 lba)
 
 	if (sd_bounce_valid && sd_bounce_lba == lba)
 		return 0;
-	if (sd_sectors && lba >= sd_sectors)
+	if (!sd_sectors || lba >= sd_sectors)
+		return -EINVAL;
+	if (sd_shl && lba > (0xffffffffu >> sd_shl))
 		return -EINVAL;
 	ret = sdio_cmd(SDIO_CMD17_TR, lba << sd_shl, SDIO_INT_DATA_RD,
 		       sd_bounce, SD_SECTOR_SIZE, NULL);

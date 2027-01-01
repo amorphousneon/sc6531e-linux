@@ -343,7 +343,7 @@ int find_main(int c, char **v)
 	for (i = 0; fs_.expr[i]; i++) {
 		char *a = fs_.expr[i];
 		if (!strcmp(a, "-name") || !strcmp(a, "-iname") || !strcmp(a, "-path")) { char *q = fs_.expr[i + 1]; if (!q) return usage(); globbed(q); if (a[1] == 'i') for (; *q; q++) if (*q >= 'A' && *q <= 'Z') *q |= 32; i++; }
-		else if (!strcmp(a, "-maxdepth") && fs_.expr[i + 1]) fs_.max = num(fs_.expr[++i], NULL);
+		else if (!strcmp(a, "-maxdepth")) { if (!fs_.expr[++i]) return usage(); fs_.max = num(fs_.expr[i], NULL); }
 		else if (!strcmp(a, "-print") || !strcmp(a, "-print0") || !strcmp(a, "-delete") || !strcmp(a, "-exec")) { fs_.any = 1; if (a[1] == 'e') while (fs_.expr[i + 1] && strcmp(fs_.expr[i], ";")) i++; }
 		else if ((!strcmp(a, "-type") || !strcmp(a, "-size") || !strcmp(a, "-newer") || !strcmp(a, "-mindepth") || !strcmp(a, "-mtime") || !strcmp(a, "-mmin")) && !fs_.expr[++i]) return usage();
 	}

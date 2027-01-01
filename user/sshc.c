@@ -186,7 +186,7 @@ int ssh_main(int c, char **v)
 		if (pty && ++since % 4 == 0 && oursize() != size) { size = oursize(); sbegin(S_REQ); s32(peer); stext("window-change"); s8(0); s32(size >> 16); s32(size & 0xffff); s32(0); s32(0); ssend(); }
 		if (co->rawat == co->rawn && !p[0].re) { char l[16]; if (pico(co->line, l, 16) >= 0 && l[0] == 'o') continue; }
 		if (!(t = srecv(0))) continue;
-		if (t == S_DATA || t == S_XDATA) { u8 *q; g32(); if (t == S_XDATA) g32(); q = gstr(&n); say(t == S_DATA ? 1 : 2, (char *)q, n); win -= n; if (win < SWIN / 2) { sbegin(S_WINDOW); s32(peer); s32(SWIN - win); ssend(); win = SWIN; } }
+		if (t == S_DATA || t == S_XDATA) { u8 *q; g32(); if (t == S_XDATA) g32(); q = gstr(&n); say(t == S_DATA ? 1 : 2, (char *)q, n); win = n > win ? 0 : win - n; if (win < SWIN / 2) { sbegin(S_WINDOW); s32(peer); s32(SWIN - win); ssend(); win = SWIN; } }
 		else if (t == S_WINDOW) g32(), theirs += g32();
 		else if (t == S_REQ) { u8 *q; g32(); q = gstr(&n); co->p++; if (n == 11 && !memcmp(q, "exit-status", 11)) out = g32(); }
 		else if (t == S_RFAIL) out = 255, closing = 1;

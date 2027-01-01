@@ -25,10 +25,11 @@ int mqtt_main(int c, char **v)
 	f = opts(&c, &v, "vrlsSh:p:t:m:u:P:C:i:", a);
 	if (!a[0]) a[0] = env("MQTT_HOST"); if (!a[0] || !a[2] || (pub && !a[3] && !(f & (M_l | M_s)))) return usage();
 	if (!a[1]) a[1] = f & M_S ? "8883" : "1883"; if (strlen(a[1]) > 5) return usage(); memcpy(port, a[1], strlen(a[1]) + 1); if (!strcmp(port, "8883")) f |= M_S;
+	if (strlen(a[0]) + (a[4] ? strlen(a[4]) : 0) + (a[5] ? strlen(a[5]) : 0) + strlen(a[2]) > 900) return usage();
 	if ((mfd = dial(a[0], port, mline)) < 0) return fail(a[0], mfd);
 	if (f & M_S && tls_open(mfd, mline, a[0], 1)) { sys(NR_close, mfd); return bad(tls_why()); }
-	r = sys(NR_open, "/dev/urandom", 0, 0); sys(NR_read, r, x, 4); sys(NR_close, r); memcpy(id, "pico-", 5); for (i = 0; i < 8; i++) id[5 + i] = "0123456789abcdef"[x[i / 2] >> 4 * (i & 1) & 15]; id[13] = 0; if (a[7]) for (i = 0; i < 15 && (id[i] = a[7][i]); i++) id[i + 1] = 0;
-	if (strlen(a[0]) + (a[4] ? strlen(a[4]) : 0) + (a[5] ? strlen(a[5]) : 0) + strlen(a[2]) > 900) return usage();
+	{ int ufd = sys(NR_open, "/dev/urandom", 0, 0); long rd = ufd >= 0 ? sys(NR_read, ufd, x, 4) : -1; if (ufd >= 0) sys(NR_close, ufd); if (rd != 4) { hang(mfd); return bad("no random numbers"); } }
+	memcpy(id, "pico-", 5); for (i = 0; i < 8; i++) id[5 + i] = "0123456789abcdef"[x[i / 2] >> 4 * (i & 1) & 15]; id[13] = 0; if (a[7]) for (i = 0; i < 15 && (id[i] = a[7][i]); i++) id[i + 1] = 0;
 	p = mstr(MOUT, "MQTT", 4); *p++ = 4; *p++ = 2 | (a[4] ? 128 : 0) | (a[5] ? 64 : 0); *p++ = 0; *p++ = 60; p = mstr(p, id, strlen(id)); if (a[4]) p = mstr(p, a[4], strlen(a[4])); if (a[5]) p = mstr(p, a[5], strlen(a[5]));
 	if (msend(0x10, MOUT, p - MOUT) || (n = mhead(&type, 50)) != 2 || type != 0x20) { hang(mfd); return bad("no answer from an MQTT server there"); }
 	mbyte(50); r = mbyte(50); if (r) { hang(mfd); return bad(r == 4 || r == 5 ? "wrong name or password (-u and -P)" : "the server refuses"); }

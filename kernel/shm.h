@@ -2,6 +2,7 @@
 /* Mailbox shared by Linux (core 0) and the USB/network side (core 1), in SCRATCH_X. */
 #ifndef SC6531E_SHM_H
 #define SC6531E_SHM_H
+#ifdef RP2350
 #define SHM_ADDR	0x20080000u
 #define SHM_MAGIC	0x32584e50u	/* "PNX2" */
 /* Why the board restarted: watchdog scratch registers 0-3, which survive a reset */
@@ -13,6 +14,19 @@
 #define WD_FAULT	0x544c4650u	/* "PFLT": pc, lr, address */
 #define CRASHES		0x401000b0u	/* POWMAN scratch 0, always on: "SAF" and a count */
 #define CRASHES_KEY	0x53414600u
+#else
+/* SC6531E has no RP2350 SCRATCH_X mailbox / doorbell / POWMAN MMIO. */
+#define SHM_ADDR	0u
+#define SHM_MAGIC	0u
+#define WD_REASON	0u
+#define WD_SCRATCH	0u
+#define WD_CLEAN	0u
+#define WD_ARMED	0u
+#define WD_PANIC	0u
+#define WD_FAULT	0u
+#define CRASHES		0u
+#define CRASHES_KEY	0u
+#endif
 #define NSLOT		8		/* connections with a terminal in Linux: SSH sessions, web requests, calls */
 #define NSSH		6		/* so many of them may be SSH sessions */
 #define NPORT		(1 + NSLOT)	/* console 0 is USB */
@@ -25,9 +39,15 @@
 #define CMD_HALT	7u		/* off, until the BOOTSEL button is pressed */
 #define CMD_PROG	5u		/* a0 = flash offset, a1 = RAM source, a2 = length, within a page */
 /* Each core wakes the other with its SIO doorbell (interrupt 26 on both). */
+#ifdef RP2350
 #define DOORBELL_OUT_SET 0xd0000180u
 #define DOORBELL_IN_CLR	0xd000018cu
 #define RING_CORE1()	(*(volatile unsigned int *)DOORBELL_OUT_SET = 1)
+#else
+#define DOORBELL_OUT_SET 0u
+#define DOORBELL_IN_CLR	0u
+#define RING_CORE1()	do { } while (0)
+#endif
 struct port {				/* ring sizes are powers of two; counters run free */
 	volatile unsigned int out_w, out_r, in_w, in_r, open, stall, used, eof;	/* stall: Linux waits for room; used: a program has it open; eof: no more input */
 	volatile unsigned int size;	/* of the terminal: columns, rows << 16; 0 when unknown */

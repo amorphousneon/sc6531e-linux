@@ -11,6 +11,7 @@ mkdir -p "$R/bin" "$R/dev" "$R/proc" "$R/tmp" "$R/etc" "$R/root" "$R/data" "$R/m
 
 VERSION=0.1-sc6531e
 CF="-mcpu=arm926ej-s -marm -mfloat-abi=soft -Os -ffreestanding -fno-builtin -nostdlib \
+    -fno-strict-aliasing \
     -Wall -Wno-misleading-indentation -Wno-dangling-pointer -Wno-dangling-else \
     -Wno-unused-function -fomit-frame-pointer -DVERSION=\"$VERSION\" \
     -ffunction-sections -fdata-sections -fno-tree-loop-distribute-patterns"

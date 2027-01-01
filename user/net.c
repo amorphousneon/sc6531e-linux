@@ -184,7 +184,7 @@ int nc_main(int c, char **v)
 		u32 port = num(v[3], NULL); char *h = scratch + 1200; const char *e = h; if (!port || port > 65535) return usage();
 		while (quiet < 60) {
 			if (sys(NR_poll, p + 1, n - 1, 50) > 0 && n > 1) { if ((r = sys(NR_read, 0, scratch, MAXUDP)) <= 0) n = 1; else if ((r = datagram(v[2], port, scratch, r)) < 0) return fail(v[2], r); quiet = 0; }
-			if (pico("udpgot", h, 600) > 0) { for (e = h, r = 0; *e; r++) { u32 x = 0; for (i = 0; i < 2; i++, e++) x = x * 16 + (*e > '9' ? *e - 'a' + 10 : *e - '0'); scratch[r] = x; } sys(NR_write, 1, scratch, r); quiet = 0; } else if (n == 1) quiet++;
+			if (pico("udpgot", h, 600) > 0) { for (e = h, r = 0; e[0] && e[1]; r++) { u32 x = 0; for (i = 0; i < 2; i++, e++) { int ch = *e | 32; x = x * 16 + (ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : *e - '0'); } scratch[r] = x; } sys(NR_write, 1, scratch, r); quiet = 0; } else if (n == 1) quiet++;
 		}
 		return 0;
 	}
@@ -244,19 +244,19 @@ again:
 	{ char host[72]; u32 k = 0; while (h[k] && h[k] != '/' && k < 71) host[k] = h[k], k++; host[k] = 0; if ((q = strchr(host, ':'))) *q = 0, port = q + 1;
 	  if ((fd = dial(host, port, line)) < 0) return fail(host, fd) + 3;
 	  if (tls && tls_open(fd, line, host, !(f & (curl ? K_k : 4)))) { sys(NR_close, fd); bad(tls_why()); return curl ? 60 : 5; }
-	  if (say1(fd, b, n) || (data && say1(fd, data, strlen(data)))) return fail(host, 32); }
+	  if (say1(fd, b, n) || (data && say1(fd, data, strlen(data)))) { hang(fd); if (big) sys(NR_munmap, big, 12288); return fail(host, 32); } }
 	for (n = 0, idle = 0, q = NULL; !q && idle < 75; ) {
 		if (n == 1000) { if (!big) big = (char *)sys(NR_mmap2, 0, 12288, 3, 0x22, -1, 0); if (BADPTR(big)) break; memcpy(b = big, scratch, n); }	/* some servers have a lot to say before the page */
 		if ((r = hear1(fd, b + n, (b == scratch ? 1000 : 12000) - n, line)) < 0 || n == 12000) break;
 		idle = r ? 0 : idle + 1; n += r; b[n] = 0; q = strstr(n - r > 3 ? b + n - r - 3 : b, "\r\n\r\n");
 	}
-	if (!q || n < 12) { hang(fd); return fail(h, 71); }
+	if (!q || n < 12) { hang(fd); if (big) sys(NR_munmap, big, 12288); return fail(h, 71); }
 	*q = 0; q += 4; code = num(b + 9, NULL);
 	for (p = b; (p = strchr(p, '\n')); ) {
 		p++;
 		if (!strncmp(p + 1, "ontent-", 7) && !strncmp(p + 9, "ength: ", 7)) want = num(p + 16, NULL);
 		if (code / 100 == 3 && hops < 5 && (!curl || f & K_L) && !strncmp(p + 1, "ocation: ", 9)) {
-			char *e = p + 10; for (r = 0; e[r] && e[r] != '\r' && r < 500; r++) ;
+			char *e = p + 10; for (r = 0; e[r] && e[r] != '\r' && e[r] != '\n' && r < 500; r++) ;
 			hang(fd); hops++; e[r] = 0;
 			{ u32 k = path ? path - url : strlen(url); if (e[0] != '/' && (strncmp(e, url, k) || (e[k] && e[k] != '/'))) a[4] = NULL; }	/* -u is for the first server only */
 			if (e[0] == '/') { n = path ? path - url : (long)strlen(url); if (n + r > 500) return fail(e, 36); memcpy(url + n, e, r + 1); } else memcpy(url, e, r + 1);
@@ -266,16 +266,16 @@ again:
 	}
 	name = file; if (!name && (!curl || f & K_O)) { char *e;	/* the name comes from the address that was asked for, not from where the server sent us */
 		memcpy(url, v[0], strlen(v[0]) + 1); e = strstr(url, "://"); e = e ? e + 3 : url; path = strchr(e, '/'); e = path ? path + 1 : e; if ((p = strchr(e, '?'))) *p = 0; for (name = p = e; path && *p; p++) if (*p == '/') name = p + 1; if (!path || !*name) name = "index.html"; }
-	if (curl ? code >= 400 && f & K_f : code != 200 && code != 206) { if ((p = strchr(b, '\r'))) *p = 0; hang(fd); flush(); ofd = 2; pf("%s: the server answered %s\n", me, b + 9); flush(); ofd = 1; return curl ? 22 : 8; }
-	if (curl && f & (K_i | K_I)) { ps(b); ps("\r\n\r\n"); flush(); if (f & K_I) { hang(fd); return 0; } }
-	if (name && !(name[0] == '-' && !name[1]) && (out = sys(NR_open, name, 01101, 0644)) < 0) { hang(fd); return fail(name, out); }
+	if (curl ? code >= 400 && f & K_f : code != 200 && code != 206) { if ((p = strchr(b, '\r'))) *p = 0; hang(fd); if (big) sys(NR_munmap, big, 12288); flush(); ofd = 2; pf("%s: the server answered %s\n", me, b + 9); flush(); ofd = 1; return curl ? 22 : 8; }
+	if (curl && f & (K_i | K_I)) { ps(b); ps("\r\n\r\n"); flush(); if (f & K_I) { hang(fd); if (big) sys(NR_munmap, big, 12288); return 0; } }
+	if (name && !(name[0] == '-' && !name[1]) && (out = sys(NR_open, name, 01101, 0644)) < 0) { hang(fd); if (big) sys(NR_munmap, big, 12288); return fail(name, out); }
 	bar = !quiet && out != 1 && term(2, NULL);
 	t0 = last = seconds10();
 	for (p = q, r = b + n - q, idle = 0, b = scratch; r >= 0 && idle < 75 && !(want && got >= want); p = b, r = hear1(fd, b, 1000, line)) {
-		idle = r ? 0 : idle + 1; got += r; if (r && (n = body(out, p, r))) { fail(out == 1 ? "standard output" : name, n); hang(fd); return 3; }
+		idle = r ? 0 : idle + 1; got += r; if (r && (n = body(out, p, r))) { fail(out == 1 ? "standard output" : name, n); hang(fd); if (big) sys(NR_munmap, big, 12288); return 3; }
 		if (bar && seconds10() - last >= 5) last = seconds10(), progress(name, got, want, t0);
 	}
-	hang(fd); if ((n = body(out, NULL, 0))) return fail(name ? name : "standard output", n) + 2;
+	hang(fd); if (big) sys(NR_munmap, big, 12288); if ((n = body(out, NULL, 0))) return fail(name ? name : "standard output", n) + 2;
 	if (bar) progress(name, got, want, t0), sys(NR_write, 2, "\n", 1);
 	if (!quiet && !curl && out != 1) { flush(); ofd = 2; pf("'%s' saved [%u]\n", name, got); flush(); ofd = 1; }
 	return want && got != want ? bad("the transfer ended early") + 3 : 0;
@@ -307,7 +307,7 @@ int wol_main(int c, char **v)
 	if (!c) return usage();
 	for (k = 0; k < c; k++) {
 		ok = mac(v[k], b + 6);
-		if (!ok && (r = load("/etc/ethers", scratch, 4095)) > 0) for (scratch[r] = 0, l = scratch; l && *l && !ok; l = e) {	/* ADDRESS NAME */
+		if (!ok && (r = load("/etc/ethers", scratch, sizeof scratch - 1)) > 0) for (scratch[r] = 0, l = scratch; l && *l && !ok; l = e) {	/* ADDRESS NAME */
 			char *n; if ((e = strchr(l, '\n'))) *e++ = 0; for (n = l; *n && *n != ' ' && *n != '\t'; n++) ; if (*n) *n++ = 0; while (*n == ' ' || *n == '\t') n++; ok = !strcmp(n, v[k]) && mac(l, b + 6); }
 		if (!ok) return bad("needs an address as 01:23:45:67:89:ab, or a name from /etc/ethers");
 		for (i = 0; i < 6; i++) b[i] = 255; for (i = 12; i < 102; i++) b[i] = b[i - 6];
@@ -335,7 +335,7 @@ int ping_main(int c, char **v)
 		if ((x = pico(q, NULL, 0)) < 0) { fail(ip, x); if (sent) break; return 2; }
 		sent++;
 		for (i = 0; i < every; i += 10) {
-			nap(10); if (s != 1 && pico("pinged", r, 40) > 0 && r[0] != '-') { u32 us = num(r, &e), ttl = num(e + 1, NULL); s = 1; got++; sum += us; if (us < min) min = us; if (us > max) max = us; pf("64 bytes from %s: seq=%u ttl=%u time=%u.%03u ms\n", ip, seq, ttl, us / 1000, us % 1000); flush(); if (seq == count) goto end; }
+			nap(10); if (s != 1 && pico("pinged", r, 40) > 0 && r[0] != '-') { u32 us = num(r, &e), ttl = *e == ' ' ? num(e + 1, NULL) : 0; s = 1; got++; sum += us; if (us < min) min = us; if (us > max) max = us; pf("64 bytes from %s: seq=%u ttl=%u time=%u.%03u ms\n", ip, seq, ttl, us / 1000, us % 1000); flush(); if (seq == count) goto end; }
 			if (sys(NR_sigtimedwait, set, 0, &none, 8) == 2) goto end;
 		}
 	}

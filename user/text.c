@@ -50,6 +50,7 @@ static void set(void)			/* [..], rs behind the [ */
 	do {
 		if (!*rs) { ro = rend + 1; return; }
 		if (*rs == '[' && rs[1] == ':') {
+			if (strlen(rs) < 9 || rs[7] != ':' || rs[8] != ']') { ro = rend + 1; return; }
 			for (k = cl; *k && strncmp(k, rs + 2, 5); k += strlen(k) + 1) ;
 			if (!*k) { ro = rend + 1; return; }
 			for (k += 6; *k; k++) out1(*k == '\220' ? R_RANGE : *k);
@@ -270,6 +271,7 @@ static int sed_parse(struct scmd *cmd, int k, const char *p, char **t, char *end
 				if (*p == '\\' && p[1]) { p++; *o++ = m->op == 's' && *p >= '1' && *p <= '9' ? *p - '0' + 16 : *p == 'n' ? '\n' : *p == 't' ? '\t' : *p; } else *o++ = *p == '&' && m->op == 's' ? 1 : *p;
 			}
 			*o++ = 0; p = f;
+			if (m->op == 'y' && strlen(T_ + m->re) != strlen(T_ + m->with)) goto wrong;
 		}
 		else if (m->op == 'a' || m->op == 'i' || m->op == 'c') { while (*p == ' ' || *p == '\\' || *p == '\n') p++; for (; *p && *p != '\n'; p++) { if (o > end - 3) goto wrong; *o++ = *p; } *o++ = 0; }
 		else if (!m->op || !strchr("dpq=n", m->op)) return bad("only s y d p q n = a i c are here"), -1;
@@ -303,7 +305,7 @@ int sed_main(int c, char **v)
 	struct scmd cmd[8]; char *const T = scratch + 1024, *t = T, *const end = T + 380; int k = 0, i = 0, r, quiet = 0, inplace = 0, ext = 0, quit = 0; u32 line; long l; char **s = v + 1; const char *script[4]; int ns = 0; char tmp[80]; int out = 0;
 	T_ = T;
 	for (; *s && s[0][0] == '-' && s[0][1]; s++) {
-		if (!strcmp(*s, "-n")) quiet = 1; else if (!strcmp(*s, "-i")) inplace = 1; else if (!strcmp(*s, "-E") || !strcmp(*s, "-r")) ext = 1; else if (!strcmp(*s, "-ne")) quiet = 1, script[ns++] = s[1] ? *++s : "";
+		if (!strcmp(*s, "-n")) quiet = 1; else if (!strcmp(*s, "-i")) inplace = 1; else if (!strcmp(*s, "-E") || !strcmp(*s, "-r")) ext = 1; else if (!strcmp(*s, "-ne") && ns < 4) quiet = 1, script[ns++] = s[1] ? *++s : "";
 		else if (!strcmp(*s, "-e") && s[1] && ns < 4) script[ns++] = *++s; else { fail(*s, 22); return usage(); }
 	}
 	if (!ns) { if (!*s) return usage(); script[ns++] = *s++; }
@@ -557,7 +559,7 @@ static u32 trset(const char *s, u8 *o)	/* a-z, \n, [:upper:] */
 {
 	u32 n = 0; int x, y;
 	while (*s && n < 256) {
-		if (!strncmp(s, "[:", 2)) { const char *t = s + 2; int lo = 0, hi = -1; if (!strncmp(t, "upper", 5)) lo = 'A', hi = 'Z'; else if (!strncmp(t, "lower", 5)) lo = 'a', hi = 'z'; else if (!strncmp(t, "digit", 5)) lo = '0', hi = '9'; else if (!strncmp(t, "space", 5)) { for (t = " \t\n\r\v\f"; *t; ) o[n++] = *t++; } else if (!strncmp(t, "al", 2)) { for (x = 'A'; x <= 'Z' && n < 200; x++) o[n++] = x; for (x = 'a'; x <= 'z' && n < 230; x++) o[n++] = x; if (t[2] == 'n') lo = '0', hi = '9'; } else if (!strncmp(t, "punct", 5)) { for (x = 33; x < 127 && n < 250; x++) if (!((x | 32) >= 'a' && (x | 32) <= 'z') && !(x >= '0' && x <= '9')) o[n++] = x; } for (; lo <= hi && n < 256; lo++) o[n++] = lo; s += 9; continue; }
+		if (!strncmp(s, "[:", 2)) { const char *t = s + 2; int lo = 0, hi = -1; if (strlen(s) < 9 || s[7] != ':' || s[8] != ']') break; if (!strncmp(t, "upper", 5)) lo = 'A', hi = 'Z'; else if (!strncmp(t, "lower", 5)) lo = 'a', hi = 'z'; else if (!strncmp(t, "digit", 5)) lo = '0', hi = '9'; else if (!strncmp(t, "space", 5)) { for (t = " \t\n\r\v\f"; *t && n < 256; ) o[n++] = *t++; } else if (!strncmp(t, "al", 2)) { for (x = 'A'; x <= 'Z' && n < 200; x++) o[n++] = x; for (x = 'a'; x <= 'z' && n < 230; x++) o[n++] = x; if (t[2] == 'n') lo = '0', hi = '9'; } else if (!strncmp(t, "punct", 5)) { for (x = 33; x < 127 && n < 250; x++) if (!((x | 32) >= 'a' && (x | 32) <= 'z') && !(x >= '0' && x <= '9')) o[n++] = x; } for (; lo <= hi && n < 256; lo++) o[n++] = lo; s += 9; continue; }
 		x = (u8)*s++; if (x == '\\' && *s) { x = *s++; x = x == 'n' ? '\n' : x == 't' ? '\t' : x == 'r' ? '\r' : x == '0' ? 0 : x; }
 		y = x; if (*s == '-' && s[1]) y = (u8)s[1], s += 2;
 		for (; x <= y && n < 256; x++) o[n++] = x;
@@ -738,7 +740,7 @@ int sum_main(int c, char **v)	/* md5sum, sha256sum */
 		if (r < 0) { ret = 1; continue; }
 		if (f & 2) {		/* a list of sums and names */
 			u32 n; char *l = readall(rfd, &n, NULL), *p, *e; if (!l) return fail("the list", 12);
-			for (p = l; *p; p = e + 1) { char *name; int k = 0; if ((e = strchr(p, '\n'))) *e = 0; else e = p + strlen(p) - 1; if (!(name = strchr(p, ' '))) continue; *name++ = 0; name++; if (input(1, &name, &k) < 0) { ret = 1; continue; } digest(sha, sum); k = strcmp(sum, p); pf("%s: %s\n", name, k ? "FAILED" : "OK"); if (k) ret = 1; if (e < p) break; }
+			for (p = l; *p; p = e + 1) { char *name; int k = 0; if ((e = strchr(p, '\n'))) *e = 0; else e = p + strlen(p) - 1; if (!(name = strchr(p, ' '))) continue; *name++ = 0; if (*name != ' ' && *name != '*') continue; name++; if (input(1, &name, &k) < 0) { ret = 1; continue; } digest(sha, sum); k = strcmp(sum, p); pf("%s: %s\n", name, k ? "FAILED" : "OK"); if (k) ret = 1; if (e < p) break; }
 			continue;
 		}
 		digest(sha, sum); pf("%s  %s\n", sum, c ? v[i - 1] : "-");

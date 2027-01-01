@@ -6,7 +6,17 @@
 struct sv { char ring[KEEP]; char out[512]; u32 n; int in, tty, to, pid; u32 k, at; u64 last; u8 alt; u16 size[4]; };	/* k, at: bytes in out, and how many of them have gone */
 static char *spot(char *b, const char *name)	/* /tmp/.session-UID/NAME; b has 48 bytes */
 {
-	char *q; u32 u = sys(201); memcpy(b, "/tmp/.session-", 14); q = b + 14; { char d[12]; int k = 12; do d[--k] = '0' + u % 10; while (u /= 10); memcpy(q, d + k, 12 - k); q += 12 - k; } if (name) { *q++ = '/'; memcpy(q, name, strlen(name) + 1); } else *q = 0; return b;
+	char *q; u32 u = sys(201); memcpy(b, "/tmp/.session-", 14); q = b + 14;
+	{ char d[12]; int k = 12; do d[--k] = '0' + u % 10; while (u /= 10); memcpy(q, d + k, 12 - k); q += 12 - k; }
+	if (name) {
+		u32 nl = strlen(name);
+		u32 rem = 48u - (u32)(q - b) - 2u;	/* room for '/' and '\0' */
+		if (nl > rem) return NULL;
+		*q++ = '/'; memcpy(q, name, nl + 1);
+	} else {
+		*q = 0;
+	}
+	return b;
 }
 static void number(char *b, u32 v) { char d[12]; int k = 12; do d[--k] = '0' + v % 10; while (v /= 10); memcpy(b, d + k, 12 - k); b[12 - k] = 0; }
 static int pair(char *slave) { int i, fd = -2; char m[] = "/dev/ptyp0"; for (i = 0; i < 4; i++) { m[9] = '0' + i; if ((fd = sys(NR_open, m, 2 | 02004000, 0)) >= 0) { memcpy(slave, m, 11); slave[5] = 't'; break; } }
@@ -25,7 +35,7 @@ static int all(int fd, const char *b, u32 n) { int t = 0; while (n && t < 300) {
 static int serve(const char *name, const char *cmd)
 {
 	char path[48], slave[24], b[260]; const char *a[] = { cmd ? "sh" : "-sh", cmd ? "-c" : NULL, cmd, NULL }; u32 have = 0, later = 0, i; long r; int st, over = 0; struct sv *s = (struct sv *)sys(NR_mmap2, 0, 4096, 3, 0x22, -1, 0); u32 pipe[2] = { 1 << 12, 0 };
-	struct { int fd; short ev, re; } p[3]; if (BADPTR(s)) return 1; spot(path, name); sys(NR_unlink, path); s->to = -1; sys(NR_sigprocmask, 0, pipe, 0, 8);
+	struct { int fd; short ev, re; } p[3]; if (BADPTR(s)) return 1; if (!spot(path, name)) return 1; sys(NR_unlink, path); s->to = -1; sys(NR_sigprocmask, 0, pipe, 0, 8);
 	if ((r = sys(14, path, 0010600, 0)) < 0 || (s->in = sys(NR_open, path, 2 | 02004000, 0)) < 0 || (s->tty = pair(slave)) < 0) { sys(NR_unlink, path); return 1; }
 	sys(221, s->in, 1031, 4096); s->size[0] = 24; s->size[1] = 80; sys(NR_ioctl, s->tty, 0x5414, s->size);
 	if (!(s->pid = vfork())) { int t; u32 none[2] = { 0, 0 }; sys(NR_sigprocmask, 2, none, 0, 8); sys(NR_setsid); if ((t = sys(NR_open, slave, 2, 0)) < 0) sys(NR_exit, 126); sys(NR_ioctl, t, 0x540e, 0); for (i = 0; i < 3; i++) sys(NR_dup2, t, i); if (t > 2) sys(NR_close, t); sys(NR_execve, "/bin/sh", a, environ); sys(NR_exit, 127); }
@@ -43,13 +53,19 @@ static int serve(const char *name, const char *cmd)
 		for (have += r; have > 1 && have >= 2u + (u8)b[1]; ) {
 			u32 l = (u8)b[1]; char *d = b + 2; u16 ws[4] = { 0 };
 			if (b[0] == 'k') all(s->tty, d, l);
-			if (b[0] == 'a' || b[0] == 'w') { memcpy(s->size, d, 4); memcpy(ws, d, 4); }
-			if (b[0] == 'a') {
-				char way[48]; left(s, path); d[l - 1] = 0; spot(way, d + 4); s->to = sys(NR_open, way, 1 | 02004000, 0); sys(NR_unlink, way); if (s->to >= 0) sys(221, s->to, 1031, 4096), sys(NR_chmod, path, 0700);
-				if (s->alt) { all(s->to, "\033[?1049h", 8); if (ws[0] > 5) ws[0]--; later = 1; }
-				else { for (i = 0; s->n >= KEEP - 520 && i < s->n && s->ring[i] != '\n'; i++) ; if (i < s->n) all(s->to, s->ring + i, s->n - i); }
+			if (b[0] == 'w' && l >= 4) { memcpy(s->size, d, 4); memcpy(ws, d, 4); sys(NR_ioctl, s->tty, 0x5414, ws); }
+			if (b[0] == 'a' && l >= 6 && l <= 20) {
+				char way[48];
+				memcpy(s->size, d, 4); memcpy(ws, d, 4);
+				left(s, path); d[l - 1] = 0;
+				if (!strchr(d + 4, '/') && !strstr(d + 4, "..") && spot(way, d + 4)) {
+					s->to = sys(NR_open, way, 1 | 02004000, 0); sys(NR_unlink, way);
+					if (s->to >= 0) sys(221, s->to, 1031, 4096), sys(NR_chmod, path, 0700);
+					if (s->alt) { all(s->to, "\033[?1049h", 8); if (ws[0] > 5) ws[0]--; later = 1; }
+					else { for (i = 0; s->n >= KEEP - 520 && i < s->n && s->ring[i] != '\n'; i++) ; if (i < s->n) all(s->to, s->ring + i, s->n - i); }
+				}
+				sys(NR_ioctl, s->tty, 0x5414, ws);
 			}
-			if (b[0] == 'a' || b[0] == 'w') sys(NR_ioctl, s->tty, 0x5414, ws);
 			if (b[0] == 'd') left(s, path);
 			if (b[0] == 'q') { sys(NR_kill, -s->pid, 1); sys(NR_kill, -s->pid, 18); over = 1; }
 			have -= 2 + l; memmove(b, b + 2 + l, have);
@@ -60,7 +76,7 @@ static int serve(const char *name, const char *cmd)
 	sys(NR_unlink, path); sys(NR_close, s->tty); for (i = 0; i < 40 && !sys(NR_wait4, s->pid, &st, 1, 0); i++) nap(25); if (i == 40) sys(NR_kill, -s->pid, 9); return 0;
 }
 /* ---- who looks at it ---- */
-static int door(const char *name) { char b[48]; int fd = sys(NR_open, spot(b, name), 1 | 02004000, 0); if (fd >= 0) sys(221, fd, 4, 1); return fd; }	/* fails when no server is behind it; from then on it waits */
+static int door(const char *name) { char b[48]; int fd; if (!spot(b, name)) return -1; fd = sys(NR_open, b, 1 | 02004000, 0); if (fd >= 0) sys(221, fd, 4, 1); return fd; }	/* fails when no server is behind it; from then on it waits */
 static void tell(int fd, int kind, const void *d, u32 n) { char b[256]; b[0] = kind; b[1] = n; memcpy(b + 2, d, n); sys(NR_write, fd, b, n + 2); }
 static void measure(u16 *w) { u16 s[4] = { 0 }; sys(NR_ioctl, 0, 0x5413, s); w[0] = s[0] ? s[0] : 24; w[1] = s[1] ? s[1] : 80; }
 static int look(const char *name, int lead)	/* until the session ends or Ctrl-A d */

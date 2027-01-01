@@ -38,19 +38,12 @@ def build_romfs(root_dir, volume='i2163linux', align=32):
         prev_hdr_off = None
         first_off = len(buf)
         for name, full, kind in items:
-            # Align to 16 bytes
-            while len(buf) & 15:
-                buf.append(0)
-            off = len(buf)
-            if prev_hdr_off is not None:
-                old_next, = struct.unpack_from('>I', buf, prev_hdr_off)
-                struct.pack_into('>I', buf, prev_hdr_off, (old_next & 0x0f) | off)
-            prev_hdr_off = off
-
             exec_bit = 0
             spec = 0
             ftype = 0
             payload = b''
+            is_reg_new = False
+            reg_key = None
 
             if kind == 'dot':
                 if is_root:
@@ -84,19 +77,30 @@ def build_romfs(root_dir, volume='i2163linux', align=32):
                     ftype = 1
                     exec_bit = 8
                 elif stat.S_ISREG(st.st_mode):
-                    key = (st.st_dev, st.st_ino)
-                    if key in seen:
+                    reg_key = (st.st_dev, st.st_ino)
+                    if reg_key in seen:
                         ftype = 0  # hardlink
-                        spec = seen[key]
+                        spec = seen[reg_key]
                     else:
-                        seen[key] = off
+                        is_reg_new = True
                         ftype = 2
                         exec_bit = 8 if (st.st_mode & 0o111) else 0
-                        data = open(full, 'rb').read()
+                        with open(full, 'rb') as rf:
+                            payload = rf.read()
                         spec = 0
-                        payload = data
                 else:
                     continue
+
+            # Align to 16 bytes and link previous entry only after accepting this entry.
+            while len(buf) & 15:
+                buf.append(0)
+            off = len(buf)
+            if prev_hdr_off is not None:
+                old_next, = struct.unpack_from('>I', buf, prev_hdr_off)
+                struct.pack_into('>I', buf, prev_hdr_off, (old_next & 0x0f) | off)
+            prev_hdr_off = off
+            if is_reg_new:
+                seen[reg_key] = off
 
             name_b = make_cstr(disp)
             # For regular files we might align payload, keep simple (16B aligned)

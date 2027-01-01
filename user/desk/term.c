@@ -38,7 +38,7 @@ static void sgr(struct vt *t)
 	int i, n = t->np ? t->np : 1; for (i = 0; i < n; i++) { int v = t->p[i] < 0 ? 0 : t->p[i];
 		if (!v) t->fg = DEF_FG, t->bg = DEF_BG, t->attr = 0, t->inv = 0; else if (v == 1) t->attr |= 1; else if (v == 4) t->attr |= 2; else if (v == 7) t->inv = 1; else if (v == 22) t->attr &= ~1; else if (v == 24) t->attr &= ~2; else if (v == 27) t->inv = 0; else if (v == 2) t->fg = DIM;
 		else if (v >= 30 && v < 38) t->fg = v - 30; else if (v >= 40 && v < 48) t->bg = v - 40; else if (v == 39) t->fg = DEF_FG; else if (v == 49) t->bg = DEF_BG; else if (v >= 90 && v < 98) t->fg = v - 82; else if (v >= 100 && v < 108) t->bg = v - 92;
-		else if ((v == 38 || v == 48) && i + 2 < n && t->p[i + 1] == 5) { int c = ours(t, t->p[i + 2] & 255); if (v == 38) t->fg = c; else t->bg = c; i += 2; } else if ((v == 38 || v == 48) && i + 4 < n && t->p[i + 1] == 2) { int c = CUBE + (t->p[i + 2] >> 6) * 16 + (t->p[i + 3] >> 6) * 4 + (t->p[i + 4] >> 6); if (v == 38) t->fg = c; else t->bg = c; i += 4; } }
+		else if ((v == 38 || v == 48) && i + 2 < n && t->p[i + 1] == 5) { int c = ours(t, t->p[i + 2] & 255); if (v == 38) t->fg = c; else t->bg = c; i += 2; } else if ((v == 38 || v == 48) && i + 4 < n && t->p[i + 1] == 2) { int r = t->p[i + 2], g = t->p[i + 3], bl = t->p[i + 4], c; r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; bl = bl < 0 ? 0 : bl > 255 ? 255 : bl; c = CUBE + (r >> 6) * 16 + (g >> 6) * 4 + (bl >> 6); if (v == 38) t->fg = c; else t->bg = c; i += 4; } }
 }
 static void answer(struct vt *t, const char *s) { if (t->fd >= 0) sys(NR_write, t->fd, s, strlen(s)); }
 static void other(struct vt *t, int on)	/* the second screen of nano and less */
@@ -101,7 +101,8 @@ static int begin_(struct vt *t)
 	char slave[24]; const char *a[4], *e[24]; int i, n = 0, pid; static const char term_[] = "TERM=xterm-256color"; if ((t->fd = pair(slave)) < 0) return -1; measure(t);
 	for (i = 0; environ[i] && n < 21; i++) if (strncmp(environ[i], "TERM=", 5) && strncmp(environ[i], "COLORTERM=", 10) && strncmp(environ[i], "DESKTOP", 7)) e[n++] = environ[i]; e[n++] = term_; e[n++] = "DESKTOP=1"; e[n] = NULL; a[0] = t->cmd[0] ? "sh" : "-sh"; a[1] = "-c"; a[2] = t->cmd; a[3] = NULL; if (!t->cmd[0]) a[1] = NULL;
 	if (!(pid = vfork())) { int s; sys(NR_setsid); if ((s = sys(NR_open, slave, 2, 0)) < 0) sys(NR_exit, 126); sys(NR_ioctl, s, 0x540e, 0); sys(NR_dup2, s, 0); sys(NR_dup2, s, 1); sys(NR_dup2, s, 2); if (s > 2) sys(NR_close, s); sys(NR_execve, "/bin/sh", a, e); sys(NR_exit, 127); }
-	t->pid = pid; return pid < 0 ? -1 : 0;
+	if (pid < 0) { sys(NR_close, t->fd); t->fd = -1; t->pid = 0; return -1; }
+	t->pid = pid; return 0;
 }
 static int topen(struct win *w, const char *arg)
 {

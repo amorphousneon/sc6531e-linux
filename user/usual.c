@@ -33,8 +33,8 @@ int journalctl_main(int c, char **v)	/* the log is what dmesg shows */
 	if (a[1] && (strlen(a[1]) > 40 || strchr(a[1], '\''))) return usage();
 	ADD(f & 1 ? "dmesg -w" : "dmesg"); if (a[1]) { ADD(" | grep -F '"); ADD(a[1]); ADD("'"); } if (n && !(f & 1)) { char d[12]; int k = 12; d[--k] = 0; do d[--k] = '0' + n % 10; while (n /= 10); ADD(" | tail -n "); ADD(d + k); } if (f & 128) { ADD(" | tac"); } *s = 0; return by(w);
 }
-int gcc_main(int c, char **v)	/* cc without the options that mean nothing to it */
-{ int i, n = 1; v[0] = "cc"; for (i = 1; i < c; i++) if (!strcmp(v[i], "-g") || !strncmp(v[i], "-W", 2) || !strncmp(v[i], "-O", 2) || !strncmp(v[i], "-std", 4) || !strncmp(v[i], "-l", 2) || !strncmp(v[i], "-f", 2) || !strncmp(v[i], "-m", 2)) ; else v[n++] = v[i]; v[n] = NULL; return n < 2 ? usage() : by(v); }
+int gcc_main(int c, char **v)	/* cc is not built on SC6531E */
+{ (void)c; (void)v; return bad("cc is not available on SC6531E"); }
 int whatis_main(int c, char **v)
 { int i, r = 0; if (c < 2) return usage(); for (i = 1; i < c; i++) { const struct applet *a = command(v[i]); const char *w; if (!a || v[i][0] == 2) { pf("%s: nothing appropriate.\n", v[i]); r = 16; } else helptext(a, &w), pf("%s - %s\n", v[i], w); } return r; }
 int copyid_main(int c, char **v)	/* ssh-copy-id [USER@]HOST: from now on this board gets in there with its key */
@@ -43,18 +43,6 @@ int copyid_main(int c, char **v)	/* ssh-copy-id [USER@]HOST: from now on this bo
 	if ((fd = sys(NR_open, "/root/.ssh/id_ed25519.pub", 0, 0)) < 0) { run(w); if ((fd = sys(NR_open, "/root/.ssh/id_ed25519.pub", 0, 0)) < 0) return bad("there is no key: ssh-keygen makes one"); }
 	a[n++] = "ssh"; a[n++] = "-T"; for (i = 1; i < c && n < 6; i++) a[n++] = v[i]; a[n++] = "umask 077; mkdir -p .ssh && cat >> .ssh/authorized_keys"; a[n] = NULL; sys(NR_dup2, fd, 0); return by(a);
 }
-/* bc and calc: awk does the arithmetic, a line at a time */
+/* bc and calc: awk is not built on SC6531E */
 int bc_main(int c, char **v)
-{
-	char *const s = scratch, *a[] = { "awk", s + 600, NULL }; int tty, i, ret = 0, places = -1; u32 n = 0; char k; while (c > 1 && v[1][0] == '-' && v[1][1] && strchr("lqs", v[1][1])) v++, c--; tty = c < 2 && term(0, NULL);
-	if (c > 1) { for (i = 1; i < c; i++) { u32 l = strlen(v[i]); if (n + l > 400) return bad("too long"); memcpy(s + n, v[i], l); n += l; s[n++] = ' '; } s[n] = 0; goto once; }
-	for (;;) {
-		if (tty) ps("> "), flush(); n = 0; while ((i = sys(NR_read, 0, &k, 1)) == 1 && k != '\n' && k != ';') if (n < 400) s[n++] = k; s[n] = 0; if (!n && i != 1) return ret;
-		if (!strncmp(s, "quit", 4)) return ret; if (!strncmp(s, "scale", 5)) { const char *q = strchr(s, '='); if (q) { for (q++; *q == ' '; q++) ; places = num(q, NULL); } continue; }
-once:		for (i = 0; s[i]; i++) if (!((s[i] >= '0' && s[i] <= '9') || ((s[i] | 32) >= 'a' && (s[i] | 32) <= 'z') || strchr(" \t.+-*/%^()<>=!,&|?:", s[i]))) return bad("this is for numbers: 2 * (3 + 4), sqrt(2), 2^10"); for (i = 0; s[i] == ' ' || s[i] == '\t'; i++) ; if (!s[i]) { if (c > 1) return ret; continue; }
-		{ char *o = s + 600; const char *q;
-		#define PUT_(x) for (q = x; *q; ) *o++ = *q++
-		PUT_("BEGIN { printf \"%."); if (places >= 0 && places < 8) *o++ = '0' + places, *o++ = 'f'; else { PUT_("7g"); } PUT_("\\n\", ("); PUT_(s); PUT_(") }"); *o = 0; }
-		if (run(a)) ret = 1; if (c > 1) return ret;
-	}
-}
+{ (void)c; (void)v; return bad("bc/awk is not available on SC6531E"); }

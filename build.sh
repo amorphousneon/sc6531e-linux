@@ -18,6 +18,8 @@ DTB=build/sc6531e-it2163.dtb
 # Patch exact romfs size into DTS (rounded up to 4 KB boundary) and compile DTB
 RSZ=$(python3 -c "import os; sz=os.path.getsize('$ROMFS'); print(hex((sz + 4095) & ~4095))")
 sed "s/flash@04180000/flash@0436e000/; s/reg = <0x04180000 0x00100000>;/reg = <0x0436e000 $RSZ>;/" kernel/sc6531e-it2163.dts > build/sc6531e-it2163.dts
+grep -q "flash@0436e000" build/sc6531e-it2163.dts || { echo "ERROR: DTS flash node patch failed"; exit 1; }
+grep -q "reg = <0x0436e000 $RSZ>;" build/sc6531e-it2163.dts || { echo "ERROR: DTS reg size patch failed"; exit 1; }
 dtc -q -I dts -O dtb -o "$DTB" build/sc6531e-it2163.dts
 
 # Generate tiny payload wrapper asm (uncompressed Image, separate DTB, and romfs)
@@ -38,6 +40,41 @@ arm-none-eabi-gcc -mcpu=arm926ej-s -marm -mfloat-abi=soft -Os -ffreestanding -no
 	-lgcc -o build/sc6531e-linux.elf
 
 arm-none-eabi-objcopy -O binary build/sc6531e-linux.elf build/sc6531e-linux.bin
-python3 -c "import os,sys; sz=os.path.getsize('build/sc6531e-linux.bin'); lim=(2<<20)-0x10000; print(f'fpmenu limit check: {sz} / {lim} bytes ({lim-sz} B free)'); sys.exit(sz>lim)"
+python3 - "$KIMG" "$DTB" "$ROMFS" "$RSZ" <<'PYEOF'
+import os, sys, subprocess
+kimg, dtb, romfs, rsz_hex = sys.argv[1:5]
+sz = os.path.getsize("build/sc6531e-linux.bin")
+lim = (2 << 20) - 0x10000
+print(f"fpmenu limit check: {sz} / {lim} bytes ({lim - sz} B free)")
+if sz > lim:
+    sys.exit("ERROR: sc6531e-linux.bin exceeds fpmenu limit")
+
+syms = {}
+out = subprocess.check_output(["arm-none-eabi-nm", "build/sc6531e-linux.elf"], text=True)
+for line in out.splitlines():
+    parts = line.split()
+    if len(parts) == 3:
+        syms[parts[2]] = int(parts[0], 16)
+
+image_dst = 0x04008000
+dtb_dst = 0x04366000
+romfs_dst = 0x0436e000
+fb_addr = 0x043f6000
+lzma_buf = 0x041f0000
+
+ilen = os.path.getsize(kimg)
+dlen = os.path.getsize(dtb)
+rsz = int(rsz_hex, 16)
+pstart = syms["__payload_start"]
+bss_start = syms["__bss_start"]
+bss_end = syms["__bss_end"]
+
+assert pstart <= image_dst, f"__payload_start {pstart:#x} > IMAGE_DST {image_dst:#x}"
+assert bss_end <= lzma_buf, f"__bss_end {bss_end:#x} > LZMA_TMP_BUF {lzma_buf:#x}"
+assert image_dst + ilen <= bss_start, f"Image end {image_dst + ilen:#x} > __bss_start {bss_start:#x}"
+assert dtb_dst + dlen <= romfs_dst, f"DTB end {dtb_dst + dlen:#x} > ROMFS_DST {romfs_dst:#x}"
+assert romfs_dst + rsz <= fb_addr, f"ROMFS end {romfs_dst + rsz:#x} > FB_ADDR {fb_addr:#x}"
+print(f"PSRAM bounds OK: Image+={bss_start - (image_dst + ilen)}B, DTB+={romfs_dst - (dtb_dst + dlen)}B, ROMFS+={fb_addr - (romfs_dst + rsz)}B")
+PYEOF
 ls -lh "$KIMG" "$DTB" "$ROMFS" build/sc6531e-linux.bin
 sha256sum build/sc6531e-linux.bin

@@ -99,10 +99,10 @@ static struct clock_event_device sc6531e_ce = {
 
 static irqreturn_t sc6531e_tim2_irq(int irq, void *dev_id)
 {
-	writel_relaxed(TIM_INT_EN | TIM_INT_CLR,
-		       tim_base + TIM2_BASE + TIM_INT);
 	if (clockevent_state_oneshot(&sc6531e_ce))
 		writel_relaxed(0, tim_base + TIM2_BASE + TIM_CTRL);
+	writel_relaxed(TIM_INT_EN | TIM_INT_CLR,
+		       tim_base + TIM2_BASE + TIM_INT);
 	if (sc6531e_ce.event_handler)
 		sc6531e_ce.event_handler(&sc6531e_ce);
 	return IRQ_HANDLED;
@@ -134,15 +134,15 @@ static int __init sc6531e_timer_init(struct device_node *np)
 	}
 
 	sc6531e_tim2_shutdown(&sc6531e_ce);
-	sched_clock_register(sc6531e_read_syst, 32, SC6531E_SYST_HZ);
-	clocksource_mmio_init(tim_base + SYST_VALUE, "sc6531e-syst",
-			      SC6531E_SYST_HZ, 200, 32, sc6531e_cs_read);
-
 	if (request_irq(irq, sc6531e_tim2_irq, IRQF_TIMER, "sc6531e-tim2", NULL)) {
 		iounmap(tim_base);
 		tim_base = NULL;
 		return -EBUSY;
 	}
+
+	sched_clock_register(sc6531e_read_syst, 32, SC6531E_SYST_HZ);
+	clocksource_mmio_init(tim_base + SYST_VALUE, "sc6531e-syst",
+			      SC6531E_SYST_HZ, 200, 32, sc6531e_cs_read);
 
 	sc6531e_ce.cpumask = cpumask_of(0);
 	clockevents_config_and_register(&sc6531e_ce, SC6531E_TIM2_HZ,
