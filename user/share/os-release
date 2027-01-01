@@ -1,0 +1,7 @@
+PRETTY_NAME="sc6531e-linux @VERSION@"
+NAME="sc6531e-linux"
+VERSION_ID="@VERSION@"
+VERSION="@VERSION@"
+ID=sc6531e-linux
+VENDOR_NAME="AmorphousNeon"
+HOME_URL="https://github.com/AmorphousNeon/sc6531e-linux"

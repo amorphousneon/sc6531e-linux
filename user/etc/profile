@@ -1,0 +1,2 @@
+# Read by every login shell. For example: export EDITOR=vi
+[ "$DESKTOP$SESSION" ] || cat /etc/motd

@@ -1,0 +1,63 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	model = "itel it2163 (Spreadtrum SC6531E)";
+	compatible = "itel,it2163", "sprd,sc6531e";
+
+	chosen {
+		bootargs = "console=ttySC0 root=mtd:root rootfstype=romfs ro init=/bin/init panic=5 printk.devkmsg=on lpj=1040000";
+	};
+
+	/* 4 MB PSRAM (MEM_REMAP == 0): DTB @ 0x04366000, root.romfs @ 0x0436E000, FB @ 0x043F6000 (40K) */
+	memory@04000000 {
+		device_type = "memory";
+		reg = <0x04000000 0x00366000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,arm926ej-s";
+			reg = <0>;
+		};
+	};
+
+	intc: interrupt-controller@80000000 {
+		compatible = "sprd,sc6531e-intc";
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		reg = <0x80000000 0x1000>, <0x80001000 0x1000>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		interrupt-parent = <&intc>;
+		ranges;
+
+		timer@81000000 {
+			compatible = "sprd,sc6531e-timer";
+			reg = <0x81000000 0x4000>;
+			interrupts = <6>, <24>; /* INTC0 bit 6 = TIM2 (26MHz), bit 24 = SYST (1kHz) */
+		};
+
+		usb@90000000 {
+			compatible = "sprd,sc6531e-usb-console";
+			reg = <0x90000000 0x100000>;
+			interrupts = <37>; /* INTC1 bit 5 */
+		};
+
+		/* Placeholder overwritten/patched by boot stub to exact RAM addr */
+		flash@04180000 {
+			compatible = "mtd-rom";
+			reg = <0x04180000 0x00100000>;
+			bank-width = <4>;
+			linux,mtd-name = "root";
+		};
+	};
+};

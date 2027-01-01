@@ -1,0 +1,123 @@
+# sc6531e-linux
+
+> Standalone **Linux 6.12** on a Spreadtrum SC6531E feature phone — `4 MiB` PSRAM, `128×160` SPI1 LCD, SMS multi-tap keypad shell, USB bulk console, and a native Rust GUI terminal.
+
+![Arch](https://img.shields.io/badge/CPU-ARM926EJ--S%20%40%20208%20MHz-1f6feb?style=flat-square)
+![Kernel](https://img.shields.io/badge/Linux-6.12.123-238636?style=flat-square)
+![RAM](https://img.shields.io/badge/PSRAM-4%20MiB-8957e5?style=flat-square)
+![Client](https://img.shields.io/badge/Host%20GUI-Rust%20%28eframe%2Fegui%29-dea584?style=flat-square)
+
+> **Currently tested on:** **itel it2163** (Spreadtrum SC6531E, `MEM_REMAP == 0`)
+
+---
+
+## What It Does
+
+- **Standalone pocket Linux terminal (`/dev/ttyLCD0`):** Full interactive `/bin/sh` (`31×26` grid, `3×5` font, blinking green cursor) on the built-in `128×160` SPI1 LCD with DECSC/DECRC and `CSI 6n` support.
+- **Built-in keypad matrix + SMS multi-tap:** `25 ms` debounced scanner (no `CONFIG_INPUT`/`evdev` bloat) using the device's own firmware keymap extracted at boot via SC6531E HW LZMA. Includes `abc` / `ABC` / `123` mode indicator in the top-right corner.
+- **Dual independent shells:** `/dev/ttyLCD0` (keypad + LCD) and `/dev/ttySC0` (USB `1782:4d00` bulk console) run separate `/bin/sh` instances so they never clobber each other.
+- **Zero-Zadig Windows USB:** Built-in Microsoft OS 1.0 (WCID / `MSFT100` / `WINUSB`) descriptors auto-bind WinUSB on Windows 10/11.
+- **Native cross-platform GUI terminal (`tools/usb_term_rs/`):** Pure-Rust `eframe`/`egui` + `vte` + `nusb` + `serialport` client with truecolor, synchronized output (`\033[?2026h`), SGR mouse reporting, auto-reconnect, and non-blocking `TransferError::Fault` recovery.
+- **IRQ-friendly display driver:** Normal SPI1 LCD flushes run in a process-context workqueue under a mutex so USB interrupts are never starved.
+- **Lean userspace:** Static ARM926EJ-S `/bin/init`, `/bin/sh` (200+ built-in commands including `neofetch`, `edit`, `ls`, `cat`, `ps`, `dmesg`), and `/bin/desktop` packed inside `root.romfs`.
+
+---
+
+## How It Works
+
+### Memory Map (`MEM_REMAP == 0`)
+
+| Region | Address | Size | Purpose |
+| :--- | :--- | :--- | :--- |
+| NOR Flash (XIP RO) | `0x00000000..0x003FFFFF` | `4 MiB` | Source firmware (`TRAPGAMI` → `DRPS` → `COLBGAMI` keymap) |
+| Internal SRAM (`KPD1`) | `0x40007F00..0x40007F4B` | `76 B` | Bootloader → kernel keymap handoff (`magic=0x4b504431`) |
+| Internal SRAM Stack | `0x40008FF0` (grows down) | — | Boot stub temporary stack |
+| PSRAM (Boot / Kernel) | `0x04000000..0x04365FFF` | `~3.4 MiB` | Boot stub, uncompressed Linux `Image` @ `0x04008000` |
+| PSRAM (DTB) | `0x04366000..0x0436DFFF` | `32 KiB` | Flattened Device Tree |
+| PSRAM (`root.romfs`) | `0x0436E000..0x043F5FFF` | `~500 KiB` | Read-only ROMFS root filesystem (`mtd-rom`) |
+| PSRAM (Framebuffer) | `0x043F6000..0x043FFFFF` | `40 KiB` | Shared `128×160` RGB565 framebuffer (boot stub + `lcdcon`) |
+
+### Boot Flow
+
+1. `fpmenu` loads `build/sc6531e-linux.bin` (must stay under **`2,031,616` B**) at `0x04000000`.
+2. [boot/main.c](boot/main.c) initializes the `128×160` LCD console, copies `root.romfs` and `DTB` into top PSRAM, extracts the firmware keymap via SC6531E HW LZMA (`0x20e00000`, `500 ms` timeout) into `0x40007f00`, copies `Image` to `0x04008000`, and jumps cleanly with MMU/caches off.
+3. Linux 6.12 boots with `irq-sc6531e`, `timer-sc6531e` (`TIM2@26MHz` + `SYST@1kHz`), `sc6531e-usb` (`IRQ 37`), and `sc6531e-lcdcon` (`/dev/ttyLCD0` + keypad scanner).
+4. `/bin/init` mounts `/proc` and `/tmp`, dims the backlight to `25%` via `/proc/backlight`, and spawns independent shells on `/dev/ttySC0` and `/dev/ttyLCD0`.
+
+---
+
+## Keypad Mapping (`/dev/ttyLCD0`)
+
+Polled every `25 ms` with edge debounce and a `600 ms` multi-tap commit window:
+
+| Key (Raw Code) | `abc` | `ABC` | `123` |
+| :--- | :--- | :--- | :--- |
+| `2` (`0x32`) | `abc2` | `ABC2` | `2` |
+| `3` (`0x33`) | `def3` | `DEF3` | `3` |
+| `4` (`0x34`) | `ghi4` | `GHI4` | `4` |
+| `5` (`0x35`) | `jkl5` | `JKL5` | `5` |
+| `6` (`0x36`) | `mno6` | `MNO6` | `6` |
+| `7` (`0x37`) | `pqrs7` | `PQRS7` | `7` |
+| `8` (`0x38`) | `tuv8` | `TUV8` | `8` |
+| `9` (`0x39`) | `wxyz9` | `WXYZ9` | `9` |
+| `1` (`0x31`) | `.,?!'"-1` | `.,?!'"-1` | `1` |
+| `0` (`0x30`) | ` 0` (space, `0`) | ` 0` | `0` |
+| `*` (`0x2a`) | `/-._\|><~:*` | `/-._\|><~:*` | `/-._\|><~:*` |
+| `#` (`0x23`) | Cycle mode `abc` → `ABC` → `123` | | |
+| D-pad (`0x04`–`0x07`) | VT arrows (`\x1b[A`, `\x1b[B`, `\x1b[D`, `\x1b[C`) | | |
+| Center / Dial (`0x0d` / `0x01`) | Enter (`\r`) | | |
+| Left softkey (`0x08`) | Tab (`\t`) | | |
+| Right softkey / Back (`0x09`) | Short: Backspace (`\x7f`) · Hold `>800 ms`: Ctrl+C (`\x03`) | | |
+
+---
+
+## Building & Flashing
+
+Prerequisites: `arm-none-eabi-gcc`, `dtc`, `python3`, and Rust (`cargo`) for the host GUI client.
+
+```sh
+# 1. Build Linux kernel Image
+env PATH="$PWD/tools:/usr/local/bin:/usr/bin:/bin" \
+  make -C src ARCH=arm CROSS_COMPILE=arm-none-eabi- Image -j$(nproc)
+
+# 2. Build static ARM926EJ-S userspace and pack build/root.romfs
+./user/build_arm.sh
+
+# 3. Assemble self-contained build/sc6531e-linux.bin
+./build.sh
+```
+
+> Pass `KPD_SAFE_SKIP=1 ./build.sh` to skip flash/LZMA keymap extraction during boot debugging.
+
+Copy `build/sc6531e-linux.bin` to `/fpbin/sc6531e-linux.bin` on your SD card and launch it from `fpmenu` (`config.txt`).
+
+### Host Terminal (`tools/usb_term_rs/`)
+
+```sh
+cargo build --release --manifest-path tools/usb_term_rs/Cargo.toml
+./tools/usb_term_rs/target/release/usb_term_rs --usb
+```
+
+Or use the minimal Python script:
+
+```sh
+python3 tools/usb_term.py
+```
+
+---
+
+## Debug Interfaces
+
+| Path | Mode | Description |
+| :--- | :--- | :--- |
+| `/proc/kpd` | `0444` | Live keypad `ticks`, `cur_ticks`, `jiffies`, `mode`, raw registers (`ctrl`/`raw`/`st`/`en`/`pol`/`deb`/`div`), `magic`/`rows`/`cols`, last event, and extracted `kpd_map[]` |
+| `/proc/backlight` | `0644` | Read/write LCD backlight percentage (`0`–`100`); `init` defaults to `25` |
+| `/proc/usb_ready` | `0444` | USB host enumeration readiness flag |
+
+---
+
+## Documentation & Credits
+
+- See **[DEVLOG.md](DEVLOG.md)** for the full chronological bring-up journal (blink/morse debugging, `MEM_REMAP == 0`, GCC `-Os` `udf #0`, `TIM2` clock gating, and every bug fix along the way).
+- **Author:** **AmorphousNeon**
+- Built on the Linux kernel (GPL-2.0), Monocypher, and open-source userspace components. Hardware initialization references Spreadtrum SC6531E bare-metal tooling (`fpdoom` / `sakurafpdoom`).

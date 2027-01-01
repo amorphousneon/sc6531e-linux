@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Spreadtrum SC6531E USB bulk console + /dev/pico control device.
+ *
+ * Implements the exact fpj2me cold-boot SC6531E UDC sequence (1782:4d00):
+ *   1. AHB USB power SET (0x20501080 = BIT(4))
+ *   2. GR USB module ctrl (0x8B000220 |= BIT(5))
+ *   3. 300 ms island settle delay
+ *   4. ADI LDO_USB OFF (0x8200147C |= 1) — soft disconnect
+ *   5. USB_CTRL |= SELF_PWR (BIT(1)) | USB_EN (BIT(0))
+ *   6. Arm EP0 (8B), EP2 OUT (64B), EP3 IN (64B), TIMEOUT_LMT = 15
+ *   7. Register IRQ 37 AND a 10 ms fallback pump timer (mirrors fpj_usb_pump)
+ *   8. ADI LDO_USB ON (0x8200147C &= ~1) — LAST, so EP0 answers GET_DESCRIPTOR
+ *      immediately when D+ pull-up asserts and the host enumerates 1782:4d00.
+ *
+ * Note: SC6531E USB FIFOs transfer 32-bit big-endian words!
+ */
+#include <linux/console.h>
+#include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/miscdevice.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_irq.h>
+#include <linux/proc_fs.h>
+#include <linux/spinlock.h>
+#include <linux/timer.h>
+#include <linux/tty.h>
+#include <linux/tty_driver.h>
+#include <linux/tty_flip.h>
+#include <linux/uaccess.h>
+
+#define AHB_USB_PWR_ADDR	0x20501080u
+#define GR_USB_CTRL_ADDR	0x8b000220u
+#define INTC1_BASE_ADDR		0x80001000u
+#define INTC1_RAW_STS		0x04
+#define ADI_BASE_ADDR		0x82000000u
+#define ADI_FIFO_STS		0x0004
+#define ADI_RD_CMD		0x0008
+#define ADI_RD_DATA		0x000c
+#define ADI_LDO_USB		0x147c
+#define ADI_WHTLED_CTRL		0x153c
+
+#define USB_CTRL		0x000
+#define USB_INT_STS		0x018
+#define USB_INT_CLR		0x01c
+#define USB_TIMEOUT_LMT		0x028
+
+#define TR_SIZE_IN_EP0		0x040
+#define REQ_SETUP_LOW		0x05c
+#define REQ_SETUP_HIGH		0x060
+#define EP0_CTRL		0x064
+#define INT_CTRL_EP0		0x068
+#define INT_STS_EP0		0x06c
+#define INT_CLR_EP0		0x070
+
+#define EP2_CTRL		0x100
+#define RCV_DATA_EP2		0x104
+#define INT_CTRL_EP2		0x10c
+#define INT_STS_EP2		0x110
+#define INT_CLR_EP2		0x114
+
+#define EP3_CTRL		0x140
+#define TRANS_SIZE_EP3		0x148
+#define INT_CTRL_EP3		0x14c
+#define INT_STS_EP3		0x150
+#define INT_CLR_EP3		0x154
+
+#define FIFO_EP0_IN		0x80000
+#define FIFO_EP3_IN		0x80008
+#define FIFO_EP2_OUT		0x80010
+
+#define USB_MAXPKT		64
+#define USB_TX_RING_SIZE	16384	/* power of 2 */
+#define USB_TX_BUSY_TICKS	2	/* 20 ms stale-busy recovery */
+
+static void __iomem *usb_base;
+static void __iomem *adi_base;
+static void __iomem *intc1_base;
+static DEFINE_SPINLOCK(usb_lock);
+static DEFINE_SPINLOCK(adi_lock);
+static int usb_host_ready;
+static int usb_in_service;
+static u32 bl_pct = 80u;
+static u8 usb_ep0_log_mask;
+static u8 usb_ep0_logged_mask;
+
+/* Non-blocking EP3 IN TX ring buffer (avoids busy-wait timeouts & FIFO clobber). */
+static u8 ep3_tx_buf[USB_TX_RING_SIZE];
+static u32 ep3_tx_r, ep3_tx_w;
+static int ep3_busy;
+static u32 ep3_busy_tick;
+static u32 usb_pump_ticks;
+
+static struct tty_driver *sc_tty_drv;
+static struct tty_port sc_tty_port;
+static struct timer_list usb_pump_timer;
+
+#define MS_VENDOR_CODE		0x20
+
+static const u8 sc_dev_desc[] __aligned(4) = {
+	0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x40,
+	0x82, 0x17, 0x00, 0x4d, 0x03, 0x02, 0x00, 0x00,
+	0x00, 0x01
+};
+
+static const u8 sc_cfg_desc[] __aligned(4) = {
+	0x09, 0x02, 0x20, 0x00, 0x01, 0x01, 0x00, 0xc0, 0x32,
+	0x09, 0x04, 0x00, 0x00, 0x02, 0xff, 0x00, 0x00, 0x00,
+	0x07, 0x05, 0x83, 0x02, 0x40, 0x00, 0x00,
+	0x07, 0x05, 0x02, 0x02, 0x40, 0x00, 0x00
+};
+
+static const u8 sc_langid_desc[] __aligned(4) = {
+	0x04, 0x03, 0x09, 0x04
+};
+
+/* Microsoft OS 1.0 String Descriptor (index 0xEE) for zero-Zadig WinUSB binding */
+static const u8 sc_ms_os_string_desc[] __aligned(4) = {
+	0x12, 0x03,
+	'M', 0x00, 'S', 0x00, 'F', 0x00, 'T', 0x00,
+	'1', 0x00, '0', 0x00, '0', 0x00,
+	MS_VENDOR_CODE, 0x00
+};
+
+/* Microsoft OS 1.0 Extended Compat ID OS Feature Descriptor (wIndex = 0x0004) */
+static const u8 sc_ms_os_compat_id_desc[] __aligned(4) = {
+	0x28, 0x00, 0x00, 0x00,				/* dwLength = 40 */
+	0x00, 0x01,					/* bcdVersion = 1.00 */
+	0x04, 0x00,					/* wIndex = 0x0004 */
+	0x01,						/* bCount = 1 */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* reserved */
+	0x00,						/* bFirstInterfaceNumber = 0 */
+	0x01,						/* reserved = 1 */
+	'W', 'I', 'N', 'U', 'S', 'B', 0x00, 0x00,	/* compatibleID */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* subCompatibleID */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00		/* reserved */
+};
+
+static u32 sc_adi_read(u32 off)
+{
+	u32 a, n = 200000;
+
+	writel_relaxed(off & 0xfffu, adi_base + ADI_RD_CMD);
+	do {
+		a = readl_relaxed(adi_base + ADI_RD_DATA);
+	} while ((a >> 31) && --n);
+	return a & 0xffffu;
+}
+
+static void sc_adi_write(u32 off, u32 val)
+{
+	u32 n = 200000;
+
+	while ((readl_relaxed(adi_base + ADI_FIFO_STS) & BIT(22)) && --n)
+		cpu_relax();
+	writel_relaxed(val, adi_base + off);
+	n = 200000;
+	while (!(readl_relaxed(adi_base + ADI_FIFO_STS) & BIT(21)) && --n)
+		cpu_relax();
+}
+
+static void sc_set_backlight_pct(u32 pct)
+{
+	unsigned long flags;
+	u32 val, tmp;
+
+	if (!adi_base)
+		return;
+	if (pct > 100u)
+		pct = 100u;
+	bl_pct = pct;
+	val = (pct * 16u + 50u) / 100u;
+	spin_lock_irqsave(&adi_lock, flags);
+	tmp = sc_adi_read(ADI_WHTLED_CTRL) & ~0x1fu;
+	if (!val)
+		tmp |= 1u;
+	else
+		val--;
+	sc_adi_write(ADI_WHTLED_CTRL, tmp | (val << 1));
+	spin_unlock_irqrestore(&adi_lock, flags);
+}
+
+static ssize_t bl_proc_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[8];
+	int n = scnprintf(tmp, sizeof(tmp), "%u\n", bl_pct);
+
+	return simple_read_from_buffer(buf, len, ppos, tmp, n);
+}
+
+static ssize_t bl_proc_write(struct file *f, const char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[16];
+	size_t n = min(len, sizeof(tmp) - 1);
+	u32 pct;
+
+	if (copy_from_user(tmp, buf, n))
+		return -EFAULT;
+	tmp[n] = '\0';
+	if (kstrtou32(strim(tmp), 10, &pct))
+		return -EINVAL;
+	sc_set_backlight_pct(pct);
+	return len;
+}
+
+static const struct proc_ops bl_proc_ops = {
+	.proc_read	= bl_proc_read,
+	.proc_write	= bl_proc_write,
+};
+
+static ssize_t usb_ready_proc_read(struct file *f, char __user *buf, size_t len, loff_t *ppos)
+{
+	char tmp[4];
+	int n = scnprintf(tmp, sizeof(tmp), "%d\n", usb_host_ready ? 1 : 0);
+
+	return simple_read_from_buffer(buf, len, ppos, tmp, n);
+}
+
+static const struct proc_ops usb_ready_proc_ops = {
+	.proc_read	= usb_ready_proc_read,
+};
+
+static inline void usb_set_maxpsize(u32 off, u32 n)
+{
+	u32 v = readl_relaxed(usb_base + off);
+
+	writel_relaxed((v & ~0x7ff000u) | (n << 12), usb_base + off);
+}
+
+static inline void usb_set_trsize(u32 off, u32 n)
+{
+	u32 v = readl_relaxed(usb_base + off);
+
+	writel_relaxed((v & ~0x1ffffu) | n, usb_base + off);
+}
+
+static void usb_fifo_write(u32 fifo_off, const u8 *src, u32 len)
+{
+	u32 i;
+
+	for (i = 0; i < len; i += 4) {
+		u32 w = 0;
+		u32 n = len - i;
+
+		if (n > 4)
+			n = 4;
+		if (n > 0) w |= (u32)src[i + 0] << 24;
+		if (n > 1) w |= (u32)src[i + 1] << 16;
+		if (n > 2) w |= (u32)src[i + 2] << 8;
+		if (n > 3) w |= (u32)src[i + 3];
+		writel_relaxed(w, usb_base + fifo_off);
+	}
+}
+
+static void usb_send_ep0(const u8 *src, u32 len)
+{
+	usb_set_maxpsize(EP0_CTRL, len);
+	usb_set_trsize(TR_SIZE_IN_EP0, len);
+	usb_fifo_write(FIFO_EP0_IN, src, len);
+	writel_relaxed(readl_relaxed(usb_base + EP0_CTRL) | BIT(27),
+		       usb_base + EP0_CTRL);
+}
+
+/* Caller must hold usb_lock. Kicks one packet (splitting exact 64B into 32+32). */
+static void usb_ep3_kick_locked(void)
+{
+	u8 pkt[USB_MAXPKT];
+	u32 avail, n, i;
+
+	if (!usb_base || !usb_host_ready || ep3_busy)
+		return;
+	avail = (ep3_tx_w - ep3_tx_r) & (USB_TX_RING_SIZE - 1);
+	if (!avail)
+		return;
+	n = avail > USB_MAXPKT ? USB_MAXPKT : avail;
+	if (n == USB_MAXPKT)
+		n = 32;	/* match usbio.c: avoid exact 64B ZLP stall */
+	for (i = 0; i < n; i++)
+		pkt[i] = ep3_tx_buf[(ep3_tx_r + i) & (USB_TX_RING_SIZE - 1)];
+	ep3_tx_r = (ep3_tx_r + n) & (USB_TX_RING_SIZE - 1);
+
+	usb_set_maxpsize(EP3_CTRL, n);
+	usb_set_trsize(TRANS_SIZE_EP3, n);
+	usb_fifo_write(FIFO_EP3_IN, pkt, n);
+	ep3_busy = 1;
+	ep3_busy_tick = usb_pump_ticks;
+	writel_relaxed(readl_relaxed(usb_base + EP3_CTRL) | BIT(27),
+		       usb_base + EP3_CTRL);
+}
+
+static size_t usb_send_ep3(const u8 *src, size_t len)
+{
+	unsigned long flags;
+	size_t i;
+
+	if (!usb_base || !usb_host_ready)
+		return len;	/* discard when no host is attached so init/sh never stall */
+	if (!len || usb_in_service)
+		return 0;
+	spin_lock_irqsave(&usb_lock, flags);
+	for (i = 0; i < len; i++) {
+		u32 next = (ep3_tx_w + 1) & (USB_TX_RING_SIZE - 1);
+
+		if (next == ep3_tx_r)
+			break;	/* ring full; report partial write for TTY backpressure */
+		ep3_tx_buf[ep3_tx_w] = src[i];
+		ep3_tx_w = next;
+	}
+	usb_ep3_kick_locked();
+	spin_unlock_irqrestore(&usb_lock, flags);
+	return i;
+}
+
+static void usb_handle_ep0(void)
+{
+	if (readl_relaxed(usb_base + INT_STS_EP0) & BIT(8)) {
+		u32 a = readl_relaxed(usb_base + REQ_SETUP_LOW);
+		u32 hi = readl_relaxed(usb_base + REQ_SETUP_HIGH);
+		u32 widx = hi & 0xffff;
+		u32 len = hi >> 16;
+		u32 req = (a >> 8) & 0xff;
+		u32 b = a & 0x7f;
+
+		if (b == 0x00 && req == 6) { /* GET_DESCRIPTOR */
+			u32 type = a >> 24;
+			u32 idx = (a >> 16) & 0xff;
+			const u8 *p = NULL;
+			u32 n = 0;
+
+			if (type == 1) {
+				p = sc_dev_desc;
+				n = sizeof(sc_dev_desc);
+				usb_ep0_log_mask |= BIT(0);
+			} else if (type == 2) {
+				p = sc_cfg_desc;
+				n = sizeof(sc_cfg_desc);
+				usb_ep0_log_mask |= BIT(1);
+			} else if (type == 3 && idx == 0) {
+				p = sc_langid_desc;
+				n = sizeof(sc_langid_desc);
+			} else if (type == 3 && idx == 0xee) {
+				p = sc_ms_os_string_desc;
+				n = sizeof(sc_ms_os_string_desc);
+			}
+			if (p)
+				usb_send_ep0(p, len < n ? len : n);
+		} else if ((a & 0x80) && (b == 0x40 || b == 0x41) &&
+			   req == MS_VENDOR_CODE && widx == 0x0004) {
+			/* MS OS 1.0 Extended Compat ID Feature Descriptor (WinUSB) */
+			u32 n = sizeof(sc_ms_os_compat_id_desc);
+
+			usb_send_ep0(sc_ms_os_compat_id_desc, len < n ? len : n);
+		} else if (b == 0x00 && req == 9) { /* SET_CONFIGURATION (HW auto-ZLP) */
+			usb_host_ready = 1;
+			usb_ep0_log_mask |= BIT(2);
+		}
+	}
+	writel_relaxed(0x3fff, usb_base + INT_CLR_EP0);
+}
+
+static void usb_handle_ep3(void)
+{
+	if (readl_relaxed(usb_base + INT_STS_EP3) & BIT(9)) {
+		writel_relaxed(BIT(9), usb_base + INT_CLR_EP3);
+		ep3_busy = 0;
+		usb_ep3_kick_locked();
+	}
+	writel_relaxed(0x3fff, usb_base + INT_CLR_EP3);
+}
+
+static void usb_handle_ep2(void)
+{
+	u8 buf[USB_MAXPKT];
+	u32 len, i;
+
+	if (readl_relaxed(usb_base + INT_STS_EP2) & 1) {
+		usb_host_ready = 1; /* host is talking on bulk OUT */
+		len = readl_relaxed(usb_base + EP2_CTRL) & 0x3ff;
+		if (len > USB_MAXPKT)
+			len = USB_MAXPKT;
+		for (i = 0; i < len; i += 4) {
+			u32 w = readl_relaxed(usb_base + FIFO_EP2_OUT);
+			u32 rem = len - i;
+
+			if (rem > 0) buf[i + 0] = (w >> 24) & 0xff;
+			if (rem > 1) buf[i + 1] = (w >> 16) & 0xff;
+			if (rem > 2) buf[i + 2] = (w >> 8) & 0xff;
+			if (rem > 3) buf[i + 3] = w & 0xff;
+		}
+		writel_relaxed(readl_relaxed(usb_base + EP2_CTRL) | BIT(28),
+			       usb_base + EP2_CTRL);
+		if (len) {
+			tty_insert_flip_string(&sc_tty_port, buf, len);
+			tty_flip_buffer_push(&sc_tty_port);
+		}
+	}
+	writel_relaxed(0x3fff, usb_base + INT_CLR_EP2);
+}
+
+static void sc6531e_usb_flush_logs(u8 mask)
+{
+	if (mask & BIT(0))
+		pr_info("usb: EP0 GET_DESC(DEV)\n");
+	if (mask & BIT(1))
+		pr_info("usb: EP0 GET_DESC(CFG)\n");
+	if (mask & BIT(2))
+		pr_info("usb: EP0 SET_CFG OK!\n");
+}
+
+/* Shared handler called by both IRQ 37 and the 10 ms fallback pump timer.
+ * Caller must hold usb_lock. Returns deferred EP0 log bits to print unlocked. */
+static u8 sc6531e_usb_service(int force_poll, int *wake_tty)
+{
+	u32 mask, old_r;
+	u8 new_logs = 0;
+
+	if (!usb_base)
+		return 0;
+	usb_in_service = 1;
+	old_r = ep3_tx_r;
+	if (force_poll || !intc1_base ||
+	    (readl_relaxed(intc1_base + INTC1_RAW_STS) & BIT(5))) {
+		mask = readl_relaxed(usb_base + USB_INT_STS);
+		if (mask & 0x3fff) {
+			if (mask & BIT(10))
+				usb_handle_ep2();
+			if (mask & BIT(11))
+				usb_handle_ep3();
+			if (mask & BIT(8))
+				usb_handle_ep0();
+			writel_relaxed(0x7f, usb_base + USB_INT_CLR);
+		}
+	}
+	if (ep3_busy && (usb_pump_ticks - ep3_busy_tick) >= USB_TX_BUSY_TICKS) {
+		if (readl_relaxed(usb_base + INT_STS_EP3) & BIT(9)) {
+			writel_relaxed(BIT(9), usb_base + INT_CLR_EP3);
+			ep3_busy = 0;
+		}
+	}
+	if (!ep3_busy)
+		usb_ep3_kick_locked();
+	if (wake_tty && ep3_tx_r != old_r) {
+		u32 used = (ep3_tx_w - ep3_tx_r) & (USB_TX_RING_SIZE - 1);
+		u32 free_sp = (USB_TX_RING_SIZE - 1) - used;
+
+		if (!used || free_sp >= 512)
+			*wake_tty = 1;
+	}
+
+	new_logs = usb_ep0_log_mask & ~usb_ep0_logged_mask;
+	usb_ep0_logged_mask |= new_logs;
+	usb_in_service = 0;
+	return new_logs;
+}
+
+static irqreturn_t sc6531e_usb_irq(int irq, void *dev_id)
+{
+	unsigned long flags;
+	int wake_tty = 0;
+	u8 logs;
+
+	spin_lock_irqsave(&usb_lock, flags);
+	logs = sc6531e_usb_service(0, &wake_tty);
+	spin_unlock_irqrestore(&usb_lock, flags);
+	if (wake_tty)
+		tty_port_tty_wakeup(&sc_tty_port);
+	if (logs)
+		sc6531e_usb_flush_logs(logs);
+	return IRQ_HANDLED;
+}
+
+static void usb_pump_cb(struct timer_list *t)
+{
+	unsigned long flags;
+	int wake_tty = 0;
+	u8 logs;
+
+	spin_lock_irqsave(&usb_lock, flags);
+	++usb_pump_ticks;
+	logs = sc6531e_usb_service(1, &wake_tty);
+	spin_unlock_irqrestore(&usb_lock, flags);
+	if (wake_tty)
+		tty_port_tty_wakeup(&sc_tty_port);
+	if (logs)
+		sc6531e_usb_flush_logs(logs);
+
+	mod_timer(&usb_pump_timer, jiffies + max(1, HZ / 100));
+}
+
+static int sc_tty_open(struct tty_struct *tty, struct file *filp)
+{
+	return tty_port_open(&sc_tty_port, tty, filp);
+}
+
+static void sc_tty_close(struct tty_struct *tty, struct file *filp)
+{
+	tty_port_close(&sc_tty_port, tty, filp);
+}
+
+static ssize_t sc_tty_write(struct tty_struct *tty, const u8 *buf, size_t count)
+{
+	return (ssize_t)usb_send_ep3(buf, count);
+}
+
+static unsigned int sc_tty_write_room(struct tty_struct *tty)
+{
+	unsigned long flags;
+	u32 used;
+
+	if (!usb_base || !usb_host_ready)
+		return USB_TX_RING_SIZE - 1;
+	spin_lock_irqsave(&usb_lock, flags);
+	used = (ep3_tx_w - ep3_tx_r) & (USB_TX_RING_SIZE - 1);
+	spin_unlock_irqrestore(&usb_lock, flags);
+	return (USB_TX_RING_SIZE - 1) - used;
+}
+
+static const struct tty_port_operations sc_tty_port_ops = { };
+
+static const struct tty_operations sc_tty_ops = {
+	.open		= sc_tty_open,
+	.close		= sc_tty_close,
+	.write		= sc_tty_write,
+	.write_room	= sc_tty_write_room,
+};
+
+static void sc_con_write(struct console *co, const char *s, unsigned int count)
+{
+	usb_send_ep3((const u8 *)s, count);
+}
+
+static struct tty_driver *sc_con_device(struct console *co, int *index)
+{
+	*index = 0;
+	return sc_tty_drv;
+}
+
+static struct console sc_console = {
+	.name	= "ttySC",
+	.write	= sc_con_write,
+	.device	= sc_con_device,
+	.flags	= CON_PRINTBUFFER,
+	.index	= 0,
+};
+
+/* Minimal /dev/pico control device so sc6531e-linux userland tools run cleanly. */
+static ssize_t pico_read(struct file *f, char __user *buf, size_t len, loff_t *p)
+{
+	static const char msg[] = "ok\n";
+	size_t n = min(len, sizeof(msg) - 1);
+
+	if (copy_to_user(buf, msg, n))
+		return -EFAULT;
+	return n;
+}
+
+static ssize_t pico_write(struct file *f, const char __user *buf, size_t len, loff_t *p)
+{
+	return len;
+}
+
+static const struct file_operations pico_fops = {
+	.owner	= THIS_MODULE,
+	.read	= pico_read,
+	.write	= pico_write,
+};
+
+static struct miscdevice pico_dev = {
+	.minor	= 240,
+	.name	= "pico",
+	.fops	= &pico_fops,
+};
+
+static void sc6531e_usb_arm_eps(void)
+{
+	writel_relaxed(readl_relaxed(usb_base + USB_CTRL) | BIT(0), usb_base + USB_CTRL);
+	usb_set_maxpsize(EP0_CTRL, 8);
+	writel_relaxed(BIT(8), usb_base + INT_CLR_EP0);
+	writel_relaxed(BIT(8), usb_base + INT_CTRL_EP0);
+	writel_relaxed(readl_relaxed(usb_base + EP0_CTRL) | BIT(28), usb_base + EP0_CTRL);
+
+	usb_set_maxpsize(EP2_CTRL, USB_MAXPKT);
+	usb_set_trsize(RCV_DATA_EP2, 0x2000);
+	writel_relaxed(0x3fff, usb_base + INT_CLR_EP2);
+	writel_relaxed(1, usb_base + INT_CTRL_EP2);
+	writel_relaxed(readl_relaxed(usb_base + EP2_CTRL) | BIT(25) | BIT(28),
+		       usb_base + EP2_CTRL);
+
+	usb_set_maxpsize(EP3_CTRL, USB_MAXPKT);
+	usb_set_trsize(TRANS_SIZE_EP3, USB_MAXPKT);
+	writel_relaxed(0x3fff, usb_base + INT_CLR_EP3);
+	writel_relaxed(BIT(9), usb_base + INT_CTRL_EP3);
+	writel_relaxed(readl_relaxed(usb_base + EP3_CTRL) | BIT(25),
+		       usb_base + EP3_CTRL);
+	writel_relaxed(15, usb_base + USB_TIMEOUT_LMT);
+}
+
+static int __init sc6531e_usb_init(void)
+{
+	struct device_node *np;
+	void __iomem *ahb_pwr = NULL, *gr_ctrl = NULL;
+	unsigned long flags;
+	int irq, ret;
+
+	np = of_find_compatible_node(NULL, NULL, "sprd,sc6531e-usb-console");
+	if (!np)
+		return -ENODEV;
+
+	usb_base = of_iomap(np, 0);
+	irq = irq_of_parse_and_map(np, 0);
+	of_node_put(np);
+	if (!usb_base || !irq) {
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+
+	ahb_pwr = ioremap(AHB_USB_PWR_ADDR, 4);
+	gr_ctrl = ioremap(GR_USB_CTRL_ADDR, 4);
+	adi_base = ioremap(ADI_BASE_ADDR, 0x2000);
+	intc1_base = ioremap(INTC1_BASE_ADDR, 0x40);
+	if (!ahb_pwr || !gr_ctrl || !adi_base || !intc1_base) {
+		ret = -ENOMEM;
+		goto err_unmap;
+	}
+
+	/* Exact fpj2me cold-boot SC6531E UDC sequence (1782:4d00): */
+	writel_relaxed(BIT(4), ahb_pwr);
+	writel_relaxed(readl_relaxed(gr_ctrl) | BIT(5), gr_ctrl);
+	mdelay(300);
+
+	/* Soft-disconnect D+ pull-up while reconfiguring UDC. */
+	spin_lock_irqsave(&adi_lock, flags);
+	sc_adi_write(ADI_LDO_USB, sc_adi_read(ADI_LDO_USB) | 1u);
+	spin_unlock_irqrestore(&adi_lock, flags);
+	mdelay(20);
+
+	writel_relaxed(readl_relaxed(usb_base + USB_CTRL) | BIT(1), usb_base + USB_CTRL);
+	writel_relaxed(readl_relaxed(usb_base + USB_CTRL) | BIT(0), usb_base + USB_CTRL);
+	sc6531e_usb_arm_eps();
+
+	iounmap(ahb_pwr);
+	iounmap(gr_ctrl);
+	ahb_pwr = NULL;
+	gr_ctrl = NULL;
+
+	tty_port_init(&sc_tty_port);
+	sc_tty_port.ops = &sc_tty_port_ops;
+	sc_tty_drv = tty_alloc_driver(1, TTY_DRIVER_REAL_RAW);
+	if (IS_ERR(sc_tty_drv)) {
+		ret = PTR_ERR(sc_tty_drv);
+		sc_tty_drv = NULL;
+		goto err_unmap;
+	}
+
+	sc_tty_drv->driver_name = "sc6531e_usb";
+	sc_tty_drv->name = "ttySC";
+	sc_tty_drv->major = 229;
+	sc_tty_drv->minor_start = 0;
+	sc_tty_drv->type = TTY_DRIVER_TYPE_SERIAL;
+	sc_tty_drv->subtype = SERIAL_TYPE_NORMAL;
+	sc_tty_drv->init_termios = tty_std_termios;
+	tty_set_operations(sc_tty_drv, &sc_tty_ops);
+	tty_port_link_device(&sc_tty_port, sc_tty_drv, 0);
+
+	ret = tty_register_driver(sc_tty_drv);
+	if (ret)
+		goto err_tty;
+
+	proc_create("backlight", 0644, NULL, &bl_proc_ops);
+	proc_create("usb_ready", 0444, NULL, &usb_ready_proc_ops);
+
+	/* Arm IRQ 37 AND 10 ms fallback pump BEFORE asserting D+ pull-up! */
+	ret = request_irq(irq, sc6531e_usb_irq, 0, "sc6531e-usb", NULL);
+	if (ret)
+		pr_warn("sc6531e-usb: request_irq(%d) failed (%d), using timer poll\n", irq, ret);
+
+	timer_setup(&usb_pump_timer, usb_pump_cb, 0);
+	mod_timer(&usb_pump_timer, jiffies + max(1, HZ / 100));
+
+	register_console(&sc_console);
+	misc_register(&pico_dev);
+
+	/* D+ pull-up ON LAST (exact fpj2me order) -> host enumerates 1782:4d00. */
+	spin_lock_irqsave(&adi_lock, flags);
+	sc_adi_write(ADI_LDO_USB, sc_adi_read(ADI_LDO_USB) & ~1u);
+	spin_unlock_irqrestore(&adi_lock, flags);
+
+	pr_info("sc6531e-usb: cold-boot init done, D+ pull-up asserted (irq %d)\n", irq);
+	return 0;
+
+err_tty:
+	tty_driver_kref_put(sc_tty_drv);
+	sc_tty_drv = NULL;
+err_unmap:
+	if (ahb_pwr) iounmap(ahb_pwr);
+	if (gr_ctrl) iounmap(gr_ctrl);
+	if (adi_base) { iounmap(adi_base); adi_base = NULL; }
+	if (intc1_base) { iounmap(intc1_base); intc1_base = NULL; }
+	if (usb_base) { iounmap(usb_base); usb_base = NULL; }
+	return ret;
+}
+device_initcall(sc6531e_usb_init);

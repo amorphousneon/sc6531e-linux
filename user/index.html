@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>sc6531e-linux</title><link rel="icon" href="data:,">
+<style>
+:root{--bg:#f4f1ea;--ink:#1c2321;--dim:#66706b;--line:#cfc9bc;--hot:#c2410c;--pad:#101614}
+@media(prefers-color-scheme:dark){:root{--bg:#141a18;--ink:#e8e4da;--dim:#93a099;--line:#33403b;--hot:#fb923c;--pad:#050807}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:860px;padding:20px 16px 48px;background:var(--bg);color:var(--ink);font:16px/1.5 ui-monospace,Menlo,Consolas,monospace}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:32px 0 8px;border-top:1px solid var(--line);padding-top:16px}
+p{margin:0 0 12px;color:var(--dim);font-size:14px}
+#stat{display:flex;flex-wrap:wrap;gap:4px 24px;margin:12px 0 0;font-size:14px}#stat b{font-weight:600}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+button,select,label.b{font:inherit;font-size:14px;min-height:40px;padding:8px 14px;border:1px solid var(--line);background:none;color:inherit;border-radius:4px;cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+:focus-visible,input:focus-visible+span{outline:2px solid var(--hot);outline-offset:2px}
+input[type=file]{position:absolute;opacity:0;width:1px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+canvas{display:block;width:100%;background:var(--pad);image-rendering:pixelated;border-radius:4px}
+#scope{image-rendering:auto;aspect-ratio:1024/360}
+#pad{touch-action:none;cursor:crosshair;max-width:320px;aspect-ratio:1}
+#ans{font-size:88px;line-height:1;color:var(--hot);min-height:88px}
+.bar{display:grid;grid-template-columns:2ch 1fr 5ch;gap:8px;align-items:center;font-size:13px}
+.bar i{height:8px;background:var(--hot);width:0}
+.tile{border:1px solid var(--line);border-radius:4px;padding:10px 12px 8px}.tile span{font-size:13px;color:var(--dim)}.tile b{display:block;font-size:24px;font-weight:600;line-height:1.3}
+.tile svg{display:block;width:100%;height:64px;margin-top:6px;overflow:visible;touch-action:pan-y}.tile small{color:var(--dim);font-size:12px;display:flex;justify-content:space-between}
+#pins{display:grid;grid-template-columns:repeat(auto-fill,minmax(124px,1fr));gap:6px}#pins button,#pins div{min-height:36px;padding:6px 8px;border:1px solid var(--line);border-radius:4px;font-size:13px;display:flex;justify-content:space-between;color:inherit}
+#pins button{border-color:var(--ink)}#pins i{font-style:normal;margin-left:8px;color:var(--dim)}#pins .hi i{color:var(--hot);font-weight:600}
+details{margin-top:12px;font-size:13px;color:var(--dim)}td,th{text-align:right;padding:0 16px 0 0;font-weight:400}
+.msg{font-size:14px;color:var(--dim);min-height:1.5em}
+</style>
+<h1 id="name">sc6531e-linux</h1>
+<div id="stat">connecting</div>
+<div class="row" style="margin-top:12px"><button id="led" aria-pressed="false">LED</button></div>
+<div class="two" id="tiles"></div>
+<details id="tab"><summary>The last readings as a table</summary><table id="rows"></table></details>
+
+<h2>Pins</h2>
+<p id="pmsg">What every pin reads now.</p>
+<div id="pins"></div>
+
+<h2>Photo filters</h2>
+<p>The picture is sent to the board at 160 pixels wide; every filter runs there, on a 150 MHz microcontroller.</p>
+<div class="row"><label class="b"><input type="file" id="file" accept="image/*"><span>Choose a photo</span></label><button id="moon">Moon</button></div>
+<div class="row" id="filters"></div>
+<div class="two"><canvas id="src" width="160" height="120"></canvas><canvas id="dst" width="160" height="120"></canvas></div>
+<div class="msg" id="imsg"></div>
+
+<h2>Digit recognition</h2>
+<p>Draw a digit from 0 to 9. A neural network stored in the board's flash reads it.</p>
+<div class="two"><div><canvas id="pad" width="112" height="112"></canvas><div class="row" style="margin-top:12px"><button id="clear">Clear</button></div></div>
+<div><div id="ans"></div><div id="bars"></div><div class="msg" id="dmsg"></div></div></div>
+
+<h2>Oscilloscope</h2>
+<p>Pins GP26, GP27 and GP28, from 0 to 3.3 V only. No signal at hand? Start the test tone and join GP15 to GP26 with a wire.</p>
+<div class="row"><button id="live" aria-pressed="false">Live</button><button id="tone" aria-pressed="false">Test tone on GP15</button>
+<select id="ch" aria-label="Pin"><option value="0">GP26</option><option value="1">GP27</option><option value="2">GP28</option></select>
+<select id="rate" aria-label="Time scale"></select></div>
+<canvas id="scope" width="1024" height="360"></canvas>
+<div class="msg" id="smsg">press Live</div>
+
+<script>
+const $=i=>document.getElementById(i);
+let queue=Promise.resolve();
+// the board answers two sessions at a time, so requests go one by one
+const ask=(u,body)=>queue=queue.catch(()=>{}).then(async()=>{const r=await fetch(u,body!==undefined?{method:'POST',body}:{});if(!r.ok)throw Error(await r.text()||r.status);return new Uint8Array(await r.arrayBuffer())});
+const text=b=>new TextDecoder().decode(b);
+
+// three graphs of the last ten minutes: temperature, processor, memory
+const NS='http://www.w3.org/2000/svg',hist=[],kinds=[['Chip temperature','°C',1,4],['Processor in use','%',0,100],['Free memory','KB',0,0]];let before=null;
+const tiles=kinds.map(([n,u])=>{const d=document.createElement('div');d.className='tile';d.innerHTML=`<span>${n}</span><b>-</b><svg viewBox="0 0 300 64" preserveAspectRatio="none" role="img" aria-label="${n}"><path fill="var(--hot)" opacity=".12"/><path fill="none" stroke="var(--hot)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/><line y1="0" y2="64" stroke="var(--dim)" vector-effect="non-scaling-stroke" visibility="hidden"/></svg><small><i style="font-style:normal"></i><i style="font-style:normal"></i></small>`;$('tiles').append(d);
+  const v=d.querySelector('svg');v.onpointermove=e=>{const r=v.getBoundingClientRect();point=Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));graphs()};v.onpointerleave=()=>{point=null;graphs()};return d});
+let point=null;
+function graphs(){
+  if(!hist.length)return;const t1=hist.at(-1).t,t0=Math.min(hist[0].t,t1-60),span=t1-t0;
+  let at=hist.at(-1);if(point!==null)for(const h of hist)if(Math.abs(h.t-t0-point*span)<Math.abs(at.t-t0-point*span))at=h;
+  tiles.forEach((d,i)=>{const[,u,dig,room]=kinds[i],vs=hist.map(h=>h.v[i]);let lo=Math.min(...vs),hi=Math.max(...vs);
+    if(room==100)lo=0,hi=100;else if(room)lo=Math.floor(lo-1),hi=Math.max(Math.ceil(hi+1),lo+room);else lo=0,hi=hist.at(-1).total;
+    const x=t=>(t-t0)/span*300,y=v=>62-(v-lo)/(hi-lo)*60,pts=hist.map(h=>x(h.t).toFixed(1)+' '+y(h.v[i]).toFixed(1)),[area,ln,cur]=d.querySelectorAll('path,line');
+    ln.setAttribute('d','M'+pts.join('L'));area.setAttribute('d',`M${x(hist[0].t)} 64L${pts.join('L')}L300 64Z`);
+    cur.setAttribute('visibility',point===null?'hidden':'visible');cur.setAttribute('x1',x(at.t));cur.setAttribute('x2',x(at.t));
+    d.querySelector('b').textContent=at.v[i].toFixed(dig)+' '+u;const[l,r]=d.querySelectorAll('small i');l.textContent=`${lo} to ${hi} ${u}`;r.textContent=point===null?`last ${span<90?Math.round(span)+' s':Math.round(span/60)+' min'}`:`${Math.round(t1-at.t)} s ago`});
+  if($('tab').open)$('rows').innerHTML='<tr><th>seconds ago<th>°C<th>% in use<th>KB free</tr>'+hist.slice(-12).reverse().map(h=>`<tr><td>${Math.round(t1-h.t)}<td>${h.v[0].toFixed(1)}<td>${h.v[1].toFixed(0)}<td>${h.v[2]}</tr>`).join('');
+}
+$('tab').ontoggle=()=>graphs();
+let made='';
+function pins(s){
+  const key=s.may+' '+s.out;if(made!=key){made=key;$('pins').innerHTML='';for(let p=0;p<29;p++){if(p>22&&p<26)continue;const can=s.may>>p&1,e=document.createElement(can?'button':'div');e.id='p'+p;e.innerHTML=`GP${p}<i></i>`;
+      if(can)e.onclick=async()=>{try{await ask(`/pin?${p},${e.classList.contains('hi')?0:1}`,'');pins(JSON.parse(text(await ask('/status'))))}catch(x){$('pmsg').textContent=x.message}};$('pins').append(e)}
+    $('pmsg').textContent=s.may?'What every pin reads now. The buttons switch the pins that this board allows.':'What every pin reads now. "web on 15 16" on the board makes buttons of the pins 15 and 16.'}
+  for(let p=0;p<29;p++){const e=$('p'+p);if(!e)continue;const hi=s.in>>p&1;e.classList.toggle('hi',!!hi);e.lastChild.textContent=(s.out>>p&1?'out ':'')+(hi?'high':'low')}
+}
+async function status(){
+  try{const s=JSON.parse(text(await ask('/status'))),h=Math.floor(s.up/3600),m=Math.floor(s.up/60)%60;
+    if(s.name)$('name').textContent=document.title=s.name+', sc6531e-linux '+s.version;
+    $('stat').innerHTML=`<span>up <b>${h} h ${m} min</b></span><span>processes <b>${s.procs}</b></span><span>files <b>${s.disk} of ${s.disks} KB</b></span>`;
+    if(before&&s.ms>before.ms){const busy=Math.max(0,Math.min(100,100-(s.idle-before.idle)*1000/(s.ms-before.ms)));hist.push({t:s.ms/1000,total:s.total,v:[s.temp/10,busy,s.free]});while(hist.length>1&&hist.at(-1).t-hist[0].t>600)hist.shift();graphs()}
+    if(before&&s.ms<before.ms)hist.length=0;before=s;pins(s);
+  }catch(e){$('stat').textContent='no answer from the board'}
+  setTimeout(status,document.hidden?30000:hist.length<3?1000:3000);
+}
+$('led').onclick=async()=>{const on=$('led').getAttribute('aria-pressed')!='true';try{await ask('/led?'+(on?1:0),'');$('led').setAttribute('aria-pressed',on)}catch(e){$('imsg').textContent='LED: '+e.message}};
+
+let gray=null,W=0,H=0,chosen=[];
+const pgm=(w,h,g)=>{const t=new TextEncoder().encode(`P5\n${w} ${h}\n255\n`),b=new Uint8Array(t.length+g.length);b.set(t);b.set(g,t.length);return b};
+function parse(b){ // P5 header with one optional comment line
+  if(b[0]!=80||b[1]!=53)throw Error(text(b).trim()||'empty answer');
+  let i=2,n=[],us='';while(n.length<3){while(b[i]<=32)i++;if(b[i]==35){let s='';while(b[i]!=10)s+=String.fromCharCode(b[i++]);us=parseInt(s.slice(1));continue}let v=0;while(b[i]>32)v=v*10+b[i++]-48;n.push(v)}
+  return{w:n[0],h:n[1],g:b.subarray(i+1),us};
+}
+function show(c,w,h,g){c.width=w;c.height=h;const x=c.getContext('2d'),d=x.createImageData(w,h);for(let i=0;i<w*h;i++){d.data[4*i]=d.data[4*i+1]=d.data[4*i+2]=g[i];d.data[4*i+3]=255}x.putImageData(d,0,0)}
+async function run(){
+  if(!gray)return;
+  $('imsg').textContent='working';const list=chosen.join(',');
+  try{const r=parse(await ask('/img'+(list?'?'+list:''),pgm(W,H,gray)));show($('dst'),r.w,r.h,r.g);
+    $('imsg').textContent=list?`${list.replaceAll(',',', ')}: ${(r.us/1000).toFixed(1)} ms on the board`:'pick a filter; several run in the order you press them'}
+  catch(e){$('imsg').textContent='failed: '+e.message}
+}
+for(const f of['blur','sharpen','edges','median','emboss','equalize','threshold','invert','flip','half']){
+  const b=document.createElement('button');b.textContent=f;b.setAttribute('aria-pressed',false);
+  b.onclick=()=>{const on=!chosen.includes(f);chosen=on?[...chosen,f]:chosen.filter(x=>x!=f);b.setAttribute('aria-pressed',on);run()};$('filters').append(b)}
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;const im=await createImageBitmap(f),k=Math.min(160/im.width,160/im.height);W=Math.max(1,Math.round(im.width*k));H=Math.max(1,Math.round(im.height*k));
+  const c=document.createElement('canvas');c.width=W;c.height=H;const x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(im,0,0,W,H);const d=x.getImageData(0,0,W,H).data;gray=new Uint8Array(W*H);
+  for(let i=0;i<W*H;i++)gray[i]=.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2];show($('src'),W,H,gray);run()};
+$('moon').onclick=async()=>{try{const r=parse(await ask('/moon'));gray=r.g;W=r.w;H=r.h;show($('src'),W,H,gray);run()}catch(e){$('imsg').textContent='failed: '+e.message}};
+
+const pad=$('pad'),px=pad.getContext('2d',{willReadFrequently:true});let last=null,timer=0;
+const wipe=()=>{px.fillStyle='#000';px.fillRect(0,0,112,112);$('ans').textContent='';$('dmsg').textContent='';bars([])};
+const bars=p=>{$('bars').innerHTML=[0,1,2,3,4,5,6,7,8,9].map(i=>`<div class="bar"><span>${i}</span><i style="width:${p[i]||0}%"></i><span>${p.length?p[i]+'%':''}</span></div>`).join('')};
+const at=e=>{const r=pad.getBoundingClientRect();return[(e.clientX-r.left)*112/r.width,(e.clientY-r.top)*112/r.height]};
+const line=(a,b)=>{px.strokeStyle='#fff';px.lineWidth=9;px.lineCap='round';px.beginPath();px.moveTo(...a);px.lineTo(b[0]+.01,b[1]);px.stroke()};
+pad.onpointerdown=e=>{pad.setPointerCapture(e.pointerId);clearTimeout(timer);last=at(e);line(last,last)};
+pad.onpointermove=e=>{if(last){const p=at(e);line(last,p);last=p}};
+pad.onpointerup=pad.onpointercancel=()=>{last=null;timer=setTimeout(read,400)};
+async function read(){
+  const d=px.getImageData(0,0,112,112).data,g=new Uint8Array(112*112);for(let i=0;i<g.length;i++)g[i]=d[4*i];
+  try{const t=text(await ask('/digit',pgm(112,112,g))).trim().split('\n');if(t.length<12)throw Error(t[0]);
+    $('ans').textContent=t[0];bars(t.slice(2).map(s=>parseInt(s.split(' ')[1])));$('dmsg').textContent=`${(parseInt(t[1])/1000).toFixed(1)} ms on the board`}
+  catch(e){$('dmsg').textContent=e.message}
+}
+const sc=$('scope').getContext('2d');let live=false;
+for(const r of[500000,200000,100000,50000,20000,10000,5000,2000]){const o=document.createElement('option');o.value=r;const ms=102400/r;o.textContent=(ms<1?ms*1000+' µs':ms+' ms')+' per square';if(r==50000)o.selected=true;$('rate').append(o)}
+function grid(){sc.fillStyle='#050807';sc.fillRect(0,0,1024,360);sc.strokeStyle='#26332e';sc.fillStyle='#93a099';sc.font='13px monospace';sc.lineWidth=1;sc.beginPath();
+  for(let i=1;i<10;i++){sc.moveTo(i*102.4,0);sc.lineTo(i*102.4,360)}for(let v=1;v<=3;v++){const y=360-v/3.3*360;sc.moveTo(0,y);sc.lineTo(1024,y);sc.fillText(v+' V',6,y-5)}sc.stroke()}
+async function sweep(){
+  if(!live)return;
+  try{const b=await ask(`/scope?${$('ch').value},${$('rate').value}`),k=b.indexOf(10),rate=+text(b.subarray(0,k)),d=[];
+    for(let i=k+1;i+1<b.length;i+=2)d.push((b[i]|b[i+1]<<8)*3.3/4096);
+    grid();sc.strokeStyle='#fb923c';sc.lineWidth=2;sc.beginPath();d.forEach((v,i)=>sc.lineTo(i,360-v/3.3*360));sc.stroke();
+    const lo=Math.min(...d),hi=Math.max(...d),mid=(lo+hi)/2;let e=[];
+    if(hi-lo>.05)for(let i=4;i<d.length;i++)if(d[i]>=mid&&d[i-1]<mid&&d[i-4]<mid)e.push(i-(d[i]-mid)/(d[i]-d[i-1]));
+    const f=e.length>1?rate*(e.length-1)/(e.at(-1)-e[0]):0;
+    $('smsg').textContent=`${lo.toFixed(2)} to ${hi.toFixed(2)} V`+(f?`, ${f<1000?f.toFixed(1)+' Hz':(f/1000).toFixed(2)+' kHz'}`:', no repeating signal');
+  }catch(e){$('smsg').textContent='failed: '+e.message}
+  setTimeout(sweep,60);
+}
+$('live').onclick=()=>{live=!live;$('live').setAttribute('aria-pressed',live);sweep()};
+$('tone').onclick=async()=>{const on=$('tone').getAttribute('aria-pressed')!='true';try{await ask('/tone?'+(on?1000:0),'');$('tone').setAttribute('aria-pressed',on)}catch(e){$('smsg').textContent=e.message}};
+grid();$('clear').onclick=wipe;wipe();status();$('moon').click();
+</script>
+</html>
