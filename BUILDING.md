@@ -31,7 +31,7 @@ env PATH="$PWD/tools:/usr/local/bin:/usr/bin:/bin" \
 > **Note:** `tools/bc` is included in `PATH` because kernel builds expect `bc`. If you modify any driver inside `kernel/drivers/`, copy it into `src/drivers/misc/` so both copies stay identical before building `Image`:
 >
 > ```sh
-> cp kernel/drivers/sc6531e-lcdcon.c kernel/drivers/sc6531e-usb.c kernel/drivers/timer-sc6531e.c src/drivers/misc/
+> cp kernel/drivers/sc6531e-lcdcon.c kernel/drivers/sc6531e-usb.c kernel/drivers/sc6531e-sd.c kernel/drivers/timer-sc6531e.c src/drivers/misc/
 > ```
 
 ### B. Static Userspace & `root.romfs`
@@ -40,7 +40,7 @@ env PATH="$PWD/tools:/usr/local/bin:/usr/bin:/bin" \
 ./user/build_arm.sh
 ```
 
-This builds `/bin/init`, `/bin/sh` (with 200+ built-in commands), and `/bin/desktop`, creates `/dev/@*` device nodes (including `/dev/ttyLCD0` `c 230:0` and `/dev/ttySC0` `c 229:0`), and packs `build/root.romfs` via `tools/mkromfs.py`.
+This builds `/bin/init`, `/bin/sh` (with 200+ built-in commands including `sd`), and `/bin/desktop`, creates `/dev/@*` device nodes (including `/dev/ttyLCD0` `c 230:0`, `/dev/ttySC0` `c 229:0`, and `/dev/sd0` `c 231:0`), and packs `build/root.romfs` via `tools/mkromfs.py`.
 
 ### C. Self-Contained Firmware Image (`build/sc6531e-linux.bin`)
 
@@ -96,7 +96,7 @@ Files to update if your PSRAM base or size differs:
 ### B. Display Resolution, Bus & Framebuffer
 Hardcoded for **`128×160` RGB565** over **SPI1 (`0x69000000`)** with parallel LCM fallback (`0x20800000` / `0x60000000`):
 - **`boot/main.c`:** `FB_ADDR`, `LCDC_BASE` (`0x20d00000`), `PIN_SPI1_CLK` (`0x8c00013c`), `SPI1_BASE` (`0x69000000`), `LCM_REG_BASE` (`0x20800000`).
-- **`kernel/drivers/sc6531e-lcdcon.c`:** `SHARED_FB_ADDR`, `SHARED_FB_SIZE` (`128 * 160 * 2`), `MAX_COLS` (`31`), `MAX_ROWS` (`26`), and the `fb_w * fb_h > (128u * 160u)` check inside `sc6531e_lcdcon_init()`.
+- **`kernel/drivers/sc6531e-lcdcon.c`:** `SHARED_FB_ADDR`, `SHARED_FB_SIZE` (`128 * 160 * 2`), `MAX_COLS` (`31`), `MAX_ROWS` (`26`), `SB_LINES` (`96` — 3-line scrollback ring in `[123]` mode, `8,928 B` `.bss`), and the `fb_w * fb_h > (128u * 160u)` check inside `sc6531e_lcdcon_init()`.
 - For a **`240×320`** panel, resize `SHARED_FB_SIZE` (`153,600 B`), reserve `~152 KiB` at the top of PSRAM, shift `ROMFS_DST`/`DTB_DST` down accordingly, and adjust `MAX_COLS`/`MAX_ROWS`.
 
 ### C. Keypad Matrix & Firmware Keymap Extraction
@@ -110,11 +110,19 @@ Hardcoded for **`128×160` RGB565** over **SPI1 (`0x69000000`)** with parallel L
 - **Timer (`TIM2` + `SYST`):** `kernel/drivers/timer-sc6531e.c` enables `APB_TIM02_EB = 0x00410000` (`0x8b0010a8`) and pulses `APB_TIM02_RST = 0x00002000` (`0x8b001068` / `0x8b002068`). Without this, `jiffies` stalls and all `timer_list` callbacks (keypad, cursor blink) never fire.
 - **Bootargs & `lpj`:** `kernel/sc6531e-it2163.dts` sets `lpj=1040000` (tuned for 208 MHz ARM926EJ-S).
 
-### E. USB Gadget & Host Client
+### E. USB Gadget, Power Control & Host Client
 - **`kernel/drivers/sc6531e-usb.c`:** `AHB_USB_PWR` (`0x20501080`), `GR_USB_CTRL` (`0x8b000220`), `ADI_LDO_USB` (`0x8200147c`), UDC base (`0x90000000`), `IRQ 37` (`INTC1 bit 5`), VID/PID `1782:4d00`, endpoints `EP_OUT = 0x02` / `EP_IN = 0x83`.
+- **Watchdog reboot / power-off (`sc6531e-usb.c`):** `ADI_ANA_EN0` (`0x1408`), `ADI_ANA_EN1` (`0x1410`), `ADI_WDG_BASE` (`0x1040`), `ADI_WDG_LOCK` (`0x1060 = 0xe551`). Wired to `register_restart_handler()` (`reboot`) and `pm_power_off` (`poweroff` / `shutdown -h now`).
+- **Shared ADI helpers:** `sc6531e_adi_read_reg()` and `sc6531e_adi_update_bits()` are exported under `adi_lock` so USB and SD never race on ADI registers.
 - **`tools/usb_term_rs/src/backend.rs` & `tools/usb_term.py`:** Update VID/PID or endpoint numbers if you change them in `sc6531e-usb.c`.
 
-### F. Branding & Hostname
+### F. Read-Only microSD (`SDIO0`)
+- **`kernel/drivers/sc6531e-sd.c` (`/dev/sd0`, `c 231:0`):** `SDIO0_BASE_ADDR` (`0x20700000`), AHB enable (`0x20501080 = 0x200`), soft reset (`0x20501040`/`0x20502040 = 0x100`), slot select (`0x205000b0`), 48 MHz clock mux (`0x8d200044`), pinmux (`0x8c00009c..0x8c0000b0`, 6 pins), `ADI_LDO_SD_REG2` (`0x1460` bit 0 clear).
+- **Strictly read-only:** Lazy PIO (`CMD17` via `buf_port`), mutex-guarded so USB/TIM2 IRQs stay enabled, bounded `jiffies` timeouts, `/proc/sd` debug output.
+- **`user/sd.c`:** Compact read-only FAT32 CLI (`sd info`, `sd ls [path]`, `sd cat <path>`, `sd cp <src> <dest>`) supporting MBR + superfloppy, LFN + 8.3, and >2 GiB cards via ARM `_llseek` (`140`).
+- **Device node:** Matches `sd0,c,231,0` in `user/build_arm.sh`.
+
+### G. Branding & Hostname
 If you fork for another model, update:
 - `kernel/sc6531e_defconfig` & `src/.config` (`CONFIG_LOCALVERSION`, `CONFIG_DEFAULT_HOSTNAME`)
 - `user/init_it2163.c` (hostname and `PS1` prompt)

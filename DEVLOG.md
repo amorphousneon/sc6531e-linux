@@ -68,14 +68,14 @@ Before LCD refresh or USB gadget enumeration worked, the only reliable output ch
 
 - An initial polish feature triggered `sc6531e_lcdcon_show_neofetch()` from USB enumeration via a workqueue (`usb_enum_work`).
 - Holding the spinlock across a full SPI1 LCD flush starved USB interrupts and caused `-EPROTO` ("hardware fault or protocol violation") on first `Enter`.
-- **Pivot:** Removed auto-`neofetch` completely and upgraded [sc6531e-lcdcon.c](file:///home/amorphn/.gemini/antigravity/scratch/i2163linux/kernel/drivers/sc6531e-lcdcon.c) into a real interactive **`/dev/ttyLCD0`** (`230:0`, `31×26`, 500 ms blinking cursor, top-right `[abc]`/`[ABC]`/`[123]` badge) using a process-context workqueue (`lcd_flush_work`) + `lcd_hw_mutex` so SPI1 transfers run with **IRQs enabled** (inline flush only during early boot / `oops_in_progress`).
+- **Pivot:** Removed auto-`neofetch` completely and upgraded [sc6531e-lcdcon.c](kernel/drivers/sc6531e-lcdcon.c) into a real interactive **`/dev/ttyLCD0`** (`230:0`, `31×26`, 500 ms blinking cursor, top-right `[abc]`/`[ABC]`/`[123]` badge) using a process-context workqueue (`lcd_flush_work`) + `lcd_hw_mutex` so SPI1 transfers run with **IRQs enabled** (inline flush only during early boot / `oops_in_progress`).
 - Updated PID 1 `init` to spawn two independent `/bin/sh` shells: one on `/dev/ttySC0` (USB) and one on `/dev/ttyLCD0` (phone LCD).
 
 ---
 
 ## 8. `TRAPGAMI` → `DRPS` → `COLBGAMI` Keymap Extraction
 
-- Implemented `kpd_extract_from_flash()` in [main.c](file:///home/amorphn/.gemini/antigravity/scratch/i2163linux/boot/main.c) to locate the phone's firmware keymap directly in NOR flash (`0x00000000..0x00200000`), falling back to `TRAPGAMI` (`0x50415254, 0x494d4147`) → `DRPS` (`0x53505244`) → `COLBGAMI` (`0x424c4f43, 0x494d4147`) decoded by the **SC6531E hardware LZMA engine** (`0x20e00000`) into temp PSRAM (`0x041f0000..0x04350000`).
+- Implemented `kpd_extract_from_flash()` in [main.c](boot/main.c) to locate the phone's firmware keymap directly in NOR flash (`0x00000000..0x00200000`), falling back to `TRAPGAMI` (`0x50415254, 0x494d4147`) → `DRPS` (`0x53505244`) → `COLBGAMI` (`0x424c4f43, 0x494d4147`) decoded by the **SC6531E hardware LZMA engine** (`0x20e00000`) into temp PSRAM (`0x041f0000..0x04350000`).
 - Stored the decoded 64-byte matrix table (`row * 8 + col` → raw SC6531E keycode) plus `row_mask`/`col_mask` in internal SRAM at **`0x40007f00`** with magic **`KPD1` (`0x4b504431`)**, safely `4,260 B` below `SRAM_STACK = 0x40008ff0`.
 
 ---
@@ -109,7 +109,7 @@ Before LCD refresh or USB gadget enumeration worked, the only reliable output ch
   - Holding `#`: `raw=0x00000011 st=0x77777714` (`1*8 + 4 = 12` → `12:23` = `'#'`)
   - `magic=0x4b504431 rows=0x1f cols=0x1f ready=1`
   - **Yet `ticks=0`!**
-- **Cause:** `kpd_timer` was properly armed in `sc6531e_lcdtty_init`, but **`TIM2`** (the clockevent driving `jiffies` and all `timer_list` callbacks) was never clock-enabled or reset in [timer-sc6531e.c](file:///home/amorphn/.gemini/antigravity/scratch/i2163linux/kernel/drivers/timer-sc6531e.c). Only USB stayed alive because it also had hardware `IRQ 37`.
+- **Cause:** `kpd_timer` was properly armed in `sc6531e_lcdtty_init`, but **`TIM2`** (the clockevent driving `jiffies` and all `timer_list` callbacks) was never clock-enabled or reset in [timer-sc6531e.c](kernel/drivers/timer-sc6531e.c). Only USB stayed alive because it also had hardware `IRQ 37`.
 - **Fix:** Mapped `0x8b001000` (`0x1100` B) via `ioremap()`, wrote `APB_TIM02_EB = 0x00410000` to `0x8b0010a8`, pulsed `APB_TIM02_RST = 0x00002000` via `0x8b001068`/`0x8b002068` (`50 us` assert/deassert), and moved `request_irq()` ahead of `clockevents_config_and_register()`. Also added `cur_ticks` and `jiffies` to `/proc/kpd`.
 
 ---
@@ -117,7 +117,7 @@ Before LCD refresh or USB gadget enumeration worked, the only reliable output ch
 ## 12. First Full Standalone Pocket Linux Boot
 
 - **`5a9e5d4a`** booted cleanly into a standalone `31×26` Linux 6.12 shell on `/dev/ttyLCD0` with a blinking green cursor, live `#` mode cycling (`[abc]` → `[ABC]` → `[123]`), working SMS multi-tap input, and `neofetch` executed directly from the physical keypad — alongside an independent USB shell on `/dev/ttySC0`.
-- Rebranded the entire repository from `i2163linux` / `it2163linux` / legacy leftovers to **`sc6531e-linux`** (output binary **`build/sc6531e-linux.bin`**).
+- Rebranded the repository to **`sc6531e-linux`** (output binary **`build/sc6531e-linux.bin`**).
 - Added **`CREDITS.md`** (Linux kernel, PicoLinux by Andrei-Alexandru Staicu, `fpdoom` by Ilya Kurdyukov, Monocypher, and AmorphousNeon) and **`BUILDING.md`** (full build steps + porting checklist for other SC6531E/SC6531DA devices).
 
 ---
